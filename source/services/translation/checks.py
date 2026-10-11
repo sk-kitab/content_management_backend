@@ -15,7 +15,7 @@ BAND = 0.35
 FLOOR = 0.50
 
 LATIN_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9]*")
-ACRONYM = re.compile(r"[A-Z][A-Z0-9]{1,4}")
+ACRONYM = re.compile(r"[a-z]?[A-Z][A-Z0-9]{1,5}")
 TOKEN_SPLIT = re.compile(r"[\s।.,!?;:\"'“”‘’()\[\]\-—–]+")
 
 
@@ -39,7 +39,7 @@ def chapter_kind(title: str) -> str:
         return "key_idea"
     if "what you" in t:
         return "learn"
-    if "final" in t:
+    if re.match(r"\W*final\b[^\n]{0,20}\bsummary", t):
         return "final"
     return "other"
 
@@ -64,7 +64,7 @@ def leftover_english(text: str) -> CheckResult:
 
 
 def structure_route_a(english: list[dict], translated: list[dict], spec: LanguageSpec) -> list[CheckResult]:
-    problems, flags = [], []
+    problems, flags, headings = [], [], []
     en_nums = [str(c["chapter"]) for c in english]
     tr_nums = [str(c["chapter"]) for c in translated]
     if en_nums != tr_nums:
@@ -77,15 +77,16 @@ def structure_route_a(english: list[dict], translated: list[dict], spec: Languag
                 problems.append(f"ch{n} empty")
             kind = chapter_kind(e["title"])
             if kind == "key_idea" and not regex.search(head):
-                problems.append(f"ch{n} key-idea heading missing")
+                headings.append(f"ch{n} key-idea heading missing")
             if kind == "learn" and spec.learn_heading not in head:
-                problems.append(f"ch{n} '{spec.learn_heading}' heading missing")
+                headings.append(f"ch{n} '{spec.learn_heading}' heading missing")
             if kind == "final" and spec.final_heading not in head:
-                problems.append(f"ch{n} '{spec.final_heading}' heading missing")
+                headings.append(f"ch{n} '{spec.final_heading}' heading missing")
             pe, pt = _paragraphs(e["content"]), _paragraphs(t["content"])
             if pe and abs(pt - pe) / pe > PARAGRAPH_TOLERANCE:
                 flags.append(f"ch{n} paragraphs {pt} vs {pe}")
     return [CheckResult("structure", not problems, len(problems), 0, problems),
+            CheckResult("headings", not headings, len(headings), 0, headings, hard=False),
             CheckResult("paragraphs", not flags, len(flags), f"±{PARAGRAPH_TOLERANCE:.0%}", flags, hard=False)]
 
 

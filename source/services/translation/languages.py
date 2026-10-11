@@ -1,6 +1,28 @@
 """Per-language settings for Indic translation. Adding a language = adding one LanguageSpec."""
 import re
+import unicodedata
 from dataclasses import dataclass
+
+
+def _is_sep(ch: str) -> bool:
+    return not (ch.isalnum() or unicodedata.category(ch)[0] == "M")
+
+
+def _literal(p: str) -> str:
+    """Heading text as a regex: spaces between words stay \\s+, but around a separator like "/" they may be absent."""
+    out = []
+    for i, ch in enumerate(p):
+        if ch.isspace():
+            if out and out[-1] in (r"\s+", r"\s*"):
+                continue
+            j = i
+            while j < len(p) and p[j].isspace():
+                j += 1
+            near = ((i > 0 and _is_sep(p[i - 1])) or (j < len(p) and _is_sep(p[j])))
+            out.append(r"\s*" if near else r"\s+")
+        else:
+            out.append(re.escape(ch))
+    return "".join(out)
 
 
 @dataclass(frozen=True)
@@ -31,7 +53,7 @@ class LanguageSpec:
         # \d matches any Unicode digit, so १ / ௧ headings match too.
         parts = re.split(r"(\{x\}|\{y\})", self.key_idea_heading)
         groups = {"{x}": r"(?P<x>\d+)", "{y}": r"(?P<y>\d+)"}
-        pattern = "".join(groups.get(p) or re.sub(r"\\?\s+", r"\\s+", re.escape(p)) for p in parts)
+        pattern = "".join(groups.get(p) or _literal(p) for p in parts)
         return re.compile(pattern)
 
 

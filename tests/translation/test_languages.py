@@ -49,6 +49,14 @@ def test_heading_regex_accepts_native_digits():
     assert ta.key_idea_regex().search("முக்கிய கருத்து ௧ / ௬")
 
 
+def test_heading_regex_is_tolerant_of_space_around_separator():
+    ta = get("tamil")
+    for h in ("முக்கிய கருத்து 1/7", "முக்கிய கருத்து 1 /7", "முக்கிய கருத்து 1 / 7"):
+        m = ta.key_idea_regex().search(h)
+        assert m and m["x"] == "1" and m["y"] == "7", h
+    assert not ta.key_idea_regex().search("முக்கியகருத்து 1 / 7")
+
+
 def test_in_script():
     assert get("tamil").in_script("த") and not get("tamil").in_script("a")
     assert get("marathi").in_script("म")
