@@ -1,8 +1,12 @@
 import os
+from typing import Callable
+
 from google import genai
 from google.genai import types
 
 from source.config import settings
+from source.services.translation.languages import LanguageSpec
+from source.services.translation.prompts import output_language_instruction
 
 _KEY_IDEA_PROMPT = """
 You are an expert nonfiction distiller. Your job is to extract the few core ideas that power the book's argument, not to summarize chapters. Prioritize accuracy, author intent, transferability, and clarity. Avoid speculation.
@@ -132,20 +136,32 @@ def _call_gemini(user_prompt: str, system_instruction: str) -> str:
     return response.text or ""
 
 
-def generate_summary(book_text: str) -> tuple[str, str]:
+def generate_summary(
+    book_text: str,
+    output_language: LanguageSpec | None = None,
+    call: Callable[[str, str], str] | None = None,
+) -> tuple[str, str]:
     """
     Two-pass Gemini summary generation.
 
     Returns (initial_summary, final_summary):
     - initial_summary: key ideas extraction (pass 1)
     - final_summary: full narrative summary using key ideas (pass 2)
+
+    output_language: write both passes in this language (translation pilot routes B and C).
+    call: (user_prompt, system_instruction) -> text; defaults to _call_gemini.
     """
-    key_ideas = _call_gemini(
+    call = call or _call_gemini
+    key_prompt, bs_prompt = _KEY_IDEA_PROMPT, _BS_PROMPT
+    if output_language is not None:
+        extra = "\n\n" + output_language_instruction(output_language)
+        key_prompt, bs_prompt = key_prompt + extra, bs_prompt + extra
+    key_ideas = call(
         f"Here is the Book\n{book_text}",
-        _KEY_IDEA_PROMPT,
+        key_prompt,
     )
-    final = _call_gemini(
+    final = call(
         f"Here is the Book to summarise\n{book_text}\n\nHere are the Key Ideas extracted from the book\n{key_ideas}",
-        _BS_PROMPT,
+        bs_prompt,
     )
     return key_ideas, final
