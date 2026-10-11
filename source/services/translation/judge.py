@@ -21,9 +21,10 @@ class JudgeError(LLMError):
     pass
 
 
-def _system(spec: LanguageSpec, metrics: list[str]) -> str:
+def _system(spec: LanguageSpec, metrics: list[str], framing: str | None = None) -> str:
     lines = "\n".join(f"- {m}: {RUBRIC[m]}" for m in metrics if m in RUBRIC)
-    return (f"You are a strict, fair evaluator of {spec.name} translations of English book summaries, "
+    framing = framing or f"{spec.name} translations of English book summaries"
+    return (f"You are a strict, fair evaluator of {framing}, "
             f"written for native {spec.name} listeners of an audio app. Score each metric from 1 to 5 "
             f"using these anchors:\n{lines}\n"
             "Give a one-line reason per metric. List up to 5 concrete issues, each quoting the exact "
@@ -80,7 +81,8 @@ def score_book(llm, english: list[dict], translated: list[dict], spec: LanguageS
 
 def score_free(llm, text: str, spec: LanguageSpec, *, tag: str) -> dict:
     prompt = f"{spec.name} text to evaluate (no reference is given; judge it as a native reader):\n\n{text}"
-    data = llm.judge_json(prompt, _system(spec, FREE_METRICS), _scores_schema(FREE_METRICS), tag=tag)
+    system = _system(spec, FREE_METRICS, f"{spec.name} book summaries")
+    data = llm.judge_json(prompt, system, _scores_schema(FREE_METRICS), tag=tag)
     return _validated(data, FREE_METRICS)
 
 
@@ -90,8 +92,7 @@ def _key_ideas_text(key_ideas_en: list[dict]) -> str:
 
 def compare(llm, key_ideas_en: list[dict], out_x: str, out_y: str, spec: LanguageSpec, *, rng,
             labels: tuple[str, str] = ("x", "y"), tag: str) -> dict:
-    swapped = rng.random() < 0.5
-    first, second = (out_y, out_x) if swapped else (out_x, out_y)
+    """Judge both orders; a label wins a metric only when both orders pick it, else tie. rng picks which runs first."""
     winner = {"type": "object", "properties": {"winner": {"type": "string", "enum": ["1", "2", "tie"]},
                                                "reason": {"type": "string"}},
               "required": ["winner", "reason"], "additionalProperties": False}
@@ -102,16 +103,24 @@ def compare(llm, key_ideas_en: list[dict], out_x: str, out_y: str, spec: Languag
     system = (f"You compare two {spec.name} summaries of the same English book. For each metric pick the "
               f"better output (\"1\" or \"2\") or \"tie\". 'accuracy' means faithful to the English key ideas. "
               f"Metrics: {', '.join(CMP_METRICS)}. Ignore length unless content is missing.")
-    prompt = (f"English key ideas (reference):\n{_key_ideas_text(key_ideas_en)}\n\n"
-              f"=== Output 1 ===\n{first}\n\n=== Output 2 ===\n{second}")
-    data = llm.judge_json(prompt, system, schema, tag=tag)
-    to_label = {"1": labels[1] if swapped else labels[0], "2": labels[0] if swapped else labels[1], "tie": "tie"}
-    try:
-        winners = {m: to_label[data["metrics"][m]["winner"]] for m in CMP_METRICS}
-    except (KeyError, TypeError) as e:
-        raise JudgeError(f"bad comparison response: {e}") from e
-    return {"winners": winners, "reasons": {m: data["metrics"][m].get("reason", "") for m in CMP_METRICS},
-            "swapped": swapped}
+
+    def run(first: str, second: str, first_label: str, second_label: str) -> tuple[dict, dict]:
+        prompt = (f"English key ideas (reference):\n{_key_ideas_text(key_ideas_en)}\n\n"
+                  f"=== Output 1 ===\n{first}\n\n=== Output 2 ===\n{second}")
+        data = llm.judge_json(prompt, system, schema, tag=tag)
+        to_label = {"1": first_label, "2": second_label, "tie": "tie"}
+        try:
+            return ({m: to_label[data["metrics"][m]["winner"]] for m in CMP_METRICS},
+                    {m: data["metrics"][m].get("reason", "") for m in CMP_METRICS})
+        except (KeyError, TypeError) as e:
+            raise JudgeError(f"bad comparison response: {e}") from e
+
+    runs = [(out_x, out_y, labels[0], labels[1]), (out_y, out_x, labels[1], labels[0])]
+    if rng.random() < 0.5:
+        runs.reverse()
+    (w1, reasons), (w2, _) = (run(*r) for r in runs)
+    winners = {m: w1[m] if w1[m] == w2[m] else "tie" for m in CMP_METRICS}
+    return {"winners": winners, "reasons": reasons, "orders_agree": {m: w1[m] == w2[m] for m in CMP_METRICS}}
 
 
 def key_idea_coverage(llm, key_ideas_en: list[dict], text: str, spec: LanguageSpec, *, tag: str) -> dict:

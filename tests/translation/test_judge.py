@@ -48,8 +48,21 @@ def test_score_free_only_reference_free_metrics():
     assert "English" not in llm.calls[0][2]
 
 
+def test_score_free_system_is_not_framed_as_translation():
+    systems = []
+    llm = FakeLLM({"judge:free": lambda p, s: systems.append(s) or _scores(judge.FREE_METRICS),
+                   "judge:A": lambda p, s: systems.append(s) or _scores(judge.SCORE_METRICS)})
+    judge.score_free(llm, "உரை", TA, tag="judge:free:tamil")
+    judge.score(llm, {"title": "", "content": "e"}, {"title": "", "content": "t"}, TA, tag="judge:A:tamil")
+    free, scored = systems
+    assert "translation" not in free.lower() and "summaries" in free and "native Tamil listeners" in free
+    assert "translations of English book summaries" in scored
+    for m in judge.FREE_METRICS:
+        assert judge.RUBRIC[m] in free
+
+
 @pytest.mark.parametrize("seed", range(6))
-def test_compare_maps_winner_back_through_random_order(seed):
+def test_compare_runs_both_orders_and_maps_winner_back(seed):
     def answer(prompt, system):
         first_is_x = prompt.index("XTEXT") < prompt.index("YTEXT")
         winner = "1" if first_is_x else "2"     # judge always prefers the X text
@@ -59,12 +72,25 @@ def test_compare_maps_winner_back_through_random_order(seed):
     out = judge.compare(llm, [{"title": "KI", "content": "c"}], "XTEXT", "YTEXT", TA,
                         rng=random.Random(seed), labels=("A", "B"), tag="judge:cmp:tamil")
     assert all(w == "A" for w in out["winners"].values())
+    assert all(out["orders_agree"].values())
+    assert len(llm.calls) == 2
+    firsts = {p.index("XTEXT") < p.index("YTEXT") for _, _, p in llm.calls}
+    assert firsts == {True, False}
+
+
+def test_compare_position_biased_judge_yields_ties():
+    llm = FakeLLM({"judge:": lambda p, s: {"metrics": {m: {"winner": "1", "reason": "r"}
+                                                       for m in judge.CMP_METRICS}}})
+    out = judge.compare(llm, [], "a", "b", TA, rng=random.Random(1), labels=("A", "B"), tag="judge:cmp:tamil")
+    assert set(out["winners"].values()) == {"tie"}
+    assert not any(out["orders_agree"].values())
 
 
 def test_compare_tie_passes_through():
     llm = FakeLLM({"judge:": lambda p, s: {"metrics": {m: {"winner": "tie", "reason": ""} for m in judge.CMP_METRICS}}})
     out = judge.compare(llm, [], "a", "b", TA, rng=random.Random(1), labels=("A", "C"), tag="judge:cmp:tamil")
     assert set(out["winners"].values()) == {"tie"}
+    assert all(out["orders_agree"].values())
 
 
 def test_coverage_counts_partial_as_half_and_missing_indices_as_missing():
