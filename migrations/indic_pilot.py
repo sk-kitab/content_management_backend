@@ -7,7 +7,7 @@ Neon is read only. Outputs and report go to tmp/exports/indic_pilot/. Re-running
 
 Usage (from backend/):
     python migrations/indic_pilot.py --dry-run
-    python migrations/indic_pilot.py --books 1 --langs tamil --routes A            # smoke test
+    python migrations/indic_pilot.py --books 1 --compare-books 0 --langs tamil --routes A --max-usd 5   # smoke test
     python migrations/indic_pilot.py                                               # full pilot
 """
 import argparse
@@ -97,10 +97,13 @@ def main(argv=None) -> int:
     meter = CostMeter(max_usd=args.max_usd)
     llm = LLM(meter)
     print(f"Judge: {llm.judge_model}{' (same-model judge)' if llm.same_model_judge else ''}")
-    result = pilot.run_pilot(llm, store, books, langs, args.compare_books, routes,
-                             book_text_fn=lambda b: sources.fetch_book_text(b, BOOKS_DIR),
-                             seed=args.seed, workers=args.workers, part1_n=args.books)
-    cost = merge_cost(args.out / "cost.json", meter.by_route())
+    try:
+        result = pilot.run_pilot(llm, store, books, langs, args.compare_books, routes,
+                                 book_text_fn=lambda b: sources.fetch_book_text(b, BOOKS_DIR),
+                                 seed=args.seed, workers=args.workers, part1_n=args.books)
+    finally:
+        # Persist spend even if the run raises or is interrupted, so cumulative cost stays accurate.
+        cost = merge_cost(args.out / "cost.json", meter.by_route())
     medians = pilot.finalize_lengths(store, langs, books)
     rep = report.build_report(store, books, langs, result, medians, hindi, cost,
                               llm.judge_model, llm.same_model_judge)

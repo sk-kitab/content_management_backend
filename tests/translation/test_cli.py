@@ -27,3 +27,25 @@ def test_merge_cost_accumulates(tmp_path):
     total = cli.merge_cost(p, {"A": row, "B": row})
     assert total["A"]["usd"] == 2.0 and total["A"]["calls"] == 2 and total["B"]["calls"] == 1
     assert json.loads(p.read_text())["A"]["input_tokens"] == 20
+
+
+def test_cost_persisted_when_run_pilot_raises(tmp_path, monkeypatch):
+    from source.services.translation.llm import GEMINI_MODEL
+
+    book = cli.sources.Book(linear_id="x", title="One", author=None, slug="one", rating_count=1,
+                            average_rating=None, pdf_path=None, chapters=[])
+
+    async def fake_load(args):
+        return [book], []
+
+    def fake_run_pilot(llm, store, books, langs, *a, **k):
+        llm.meter.add("A:tamil:one", GEMINI_MODEL, 100, 50, 1.0)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cli, "_load", fake_load)
+    monkeypatch.setattr(cli.pilot, "run_pilot", fake_run_pilot)
+    import pytest
+    with pytest.raises(RuntimeError, match="boom"):
+        cli.main(["--langs", "tamil", "--routes", "A", "--out", str(tmp_path)])
+    saved = json.loads((tmp_path / "cost.json").read_text())
+    assert saved["A"]["calls"] == 1 and saved["A"]["input_tokens"] == 100 and saved["A"]["usd"] > 0
