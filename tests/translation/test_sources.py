@@ -35,3 +35,23 @@ def test_key_ideas_prefers_titles_then_falls_back_to_middle():
 
 def test_slugify():
     assert sources.slugify("Man's Search for Meaning!") == "man-s-search-for-meaning"
+
+
+def test_select_books_orders_with_linear_id_tiebreaker():
+    from sqlalchemy.dialects import postgresql
+    import asyncio
+
+    seen = []
+
+    class _Result:
+        def scalars(self):
+            return iter([])
+
+    class _Session:
+        async def execute(self, q):
+            seen.append(str(q.compile(dialect=postgresql.dialect())))
+            return _Result()
+
+    asyncio.run(sources.select_books(_Session(), 3))
+    order_by = seen[0].split("ORDER BY")[1]
+    assert order_by.strip().endswith("summaries.linear_id")

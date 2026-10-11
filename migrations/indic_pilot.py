@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 
 BACKEND = Path(__file__).resolve().parents[1]
@@ -22,7 +23,7 @@ sys.path.insert(0, str(BACKEND))
 from sqlalchemy import text  # noqa: E402
 
 from source.database import SessionLocal  # noqa: E402
-from source.services.translation import pilot, report, sources  # noqa: E402
+from source.services.translation import checks, pilot, report, sources  # noqa: E402
 from source.services.translation.languages import LANGUAGES, get  # noqa: E402
 from source.services.translation.llm import CostMeter, LLM  # noqa: E402
 
@@ -57,6 +58,12 @@ def merge_cost(path: Path, by_route: dict) -> dict:
     return total
 
 
+def describe_chapters(chapters: list[dict]) -> str:
+    kinds = Counter(checks.chapter_kind(c["title"]) for c in chapters)
+    counts = " ".join(f"{k}={kinds[k]}" for k in ("key_idea", "learn", "final", "other"))
+    return f"{len(chapters)} chapters: {counts}"
+
+
 async def _load(args):
     async with SessionLocal() as s:
         await s.execute(text("SET TRANSACTION READ ONLY"))
@@ -81,6 +88,8 @@ def main(argv=None) -> int:
     print("Books (by Goodreads rating_count):")
     for i, b in enumerate(books[:args.books], 1):
         print(f"  {i:2}. {b.title} — {b.rating_count} ratings ({b.linear_id})")
+        if args.dry_run:
+            print(f"      {describe_chapters(b.chapters)}")
 
     if args.dry_run:
         words = {}

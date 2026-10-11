@@ -51,3 +51,26 @@ def test_cost_persisted_when_run_pilot_raises(tmp_path, monkeypatch):
     assert saved["A"]["calls"] == 1 and saved["A"]["input_tokens"] == 100 and saved["A"]["usd"] > 0
     by_tag = json.loads((tmp_path / "cost_by_tag.json").read_text())
     assert by_tag["A:tamil:one:one"]["calls"] == 1 and by_tag["A:tamil:one:one"]["usd"] > 0
+
+
+def test_dry_run_prints_chapter_kind_counts_per_book(tmp_path, monkeypatch, capsys):
+    chapters = [{"chapter": "1", "title": "What you'll learn", "content": "a"},
+                {"chapter": "2", "title": "Key Idea 1 of 2: A", "content": "b"},
+                {"chapter": "3", "title": "Key Idea 2 of 2: B", "content": "c"},
+                {"chapter": "4", "title": "Final Summary", "content": "d"},
+                {"chapter": "5", "title": "Epilogue", "content": "e"}]
+    book = cli.sources.Book(linear_id="x", title="One", author=None, slug="one", rating_count=1,
+                            average_rating=None, pdf_path=None, chapters=chapters)
+
+    async def fake_load(args):
+        return [book], []
+
+    def no_pdf(b, d):
+        raise FileNotFoundError("none")
+
+    monkeypatch.setattr(cli, "_load", fake_load)
+    monkeypatch.setattr(cli.sources, "fetch_book_text", no_pdf)
+    assert cli.main(["--langs", "tamil", "--books", "1", "--compare-books", "1", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "5 chapters" in out and "key_idea=2" in out and "learn=1" in out
+    assert "final=1" in out and "other=1" in out

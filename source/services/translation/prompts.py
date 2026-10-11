@@ -91,5 +91,7 @@ Keep paragraph breaks. Return only the translated text.
 
 def output_language_instruction(spec: LanguageSpec) -> str:
     return (f"Write the key ideas and summary in {spec.name} ({spec.script} script), in simple, natural "
-            f"language for native readers. Use these headings: \"{spec.format_key_idea('X', 'Y')}\", "
-            f"\"{spec.learn_heading}\", \"{spec.final_heading}\".")
+            f"language for native readers. Do not write the English headings. "
+            f"Write \"Key Idea {{number}} of {{total}}\" as \"{spec.format_key_idea('{number}', '{total}')}\", "
+            f"\"What you'll learn\" as \"{spec.learn_heading}\", and the final summary heading as "
+            f"\"{spec.final_heading}\". Use Western digits.")

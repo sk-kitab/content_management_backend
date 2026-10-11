@@ -78,7 +78,8 @@ async def select_books(session, n: int, only: str | None = None) -> list[Book]:
     q = select(Summary).where(Summary.language == "english")
     if only:
         q = q.where(Summary.linear_id == only)
-    q = q.order_by(Summary.rating_count.desc().nullslast(), Summary.average_rating.desc().nullslast())
+    q = q.order_by(Summary.rating_count.desc().nullslast(), Summary.average_rating.desc().nullslast(),
+                   Summary.linear_id)
     books = []
     for s in (await session.execute(q)).scalars():
         chapters = normalize_chapters(s.summary_chapters)

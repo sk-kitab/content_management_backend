@@ -25,5 +25,9 @@ def test_output_language_appends_instruction_to_both_prompts():
     ta = get("tamil")
     svc.generate_summary("BOOK", output_language=ta, call=call)
     for _, system in sent:
-        assert system.endswith(ta.final_heading + '".')
+        assert system.endswith("Use Western digits.")
+        assert "Do not write the English headings." in system
+        assert f'"Key Idea {{number}} of {{total}}" as "{ta.format_key_idea("{number}", "{total}")}"' in system
+        assert f'"What you\'ll learn" as "{ta.learn_heading}"' in system
+        assert f'the final summary heading as "{ta.final_heading}"' in system
         assert "Tamil (Tamil script)" in system
