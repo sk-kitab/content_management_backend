@@ -10,6 +10,7 @@ from source.services.translation.checks import BAND
 from source.services.translation.pilot import PilotResult, Store
 
 ROUTES = ("A", "B", "C")
+COVERAGE_LABEL = "Agreement with current English summary's key ideas (favours route A by construction)"
 
 
 def _hard_ok(results: list[dict]) -> bool:
@@ -36,6 +37,7 @@ def _comparison(store: Store, books, spec) -> dict:
     pairs: dict[str, dict] = {}
     free: dict[str, list] = {r: [] for r in ROUTES}
     coverage: dict[str, list] = {r: [] for r in ROUTES}
+    route_checks = {r: {"checked": 0, "passed": 0, "failed_checks": {}} for r in ROUTES}
     for b in books:
         lang, slug = spec.key, b.slug
         if store.has(lang, slug, "compare.json"):
@@ -45,6 +47,14 @@ def _comparison(store: Store, books, spec) -> dict:
                 for m, w in cmp["winners"].items():
                     agg[m][w] += 1
         for r in ROUTES:
+            if store.has(lang, slug, f"{r}.checks.json"):
+                results = store.read(lang, slug, f"{r}.checks.json")["results"]
+                rc = route_checks[r]
+                rc["checked"] += 1
+                rc["passed"] += _hard_ok(results)
+                for c in results:
+                    if c["hard"] and not c["passed"]:
+                        rc["failed_checks"][c["name"]] = rc["failed_checks"].get(c["name"], 0) + 1
             if store.has(lang, slug, f"{r}.free.json"):
                 free[r].append(store.read(lang, slug, f"{r}.free.json")["scores"])
             if store.has(lang, slug, f"{r}.coverage.json"):
@@ -52,7 +62,27 @@ def _comparison(store: Store, books, spec) -> dict:
     return {"pairs": pairs,
             "free": {r: {m: round(statistics.mean(s[m]["score"] for s in rows), 2) for m in judge.FREE_METRICS}
                      for r, rows in free.items() if rows},
-            "coverage": {r: round(statistics.mean(v), 3) for r, v in coverage.items() if v}}
+            "coverage": {r: round(statistics.mean(v), 3) for r, v in coverage.items() if v},
+            "route_checks": {r: rc for r, rc in route_checks.items() if rc["checked"]}}
+
+
+def _cost_per_output(cost_by_tag: dict | None, langs, slugs: list[str]) -> dict[str, float]:
+    """Mean USD per (language, book) output for each route, over the comparison books only."""
+    if not cost_by_tag:
+        return {}
+    usd: dict[tuple, float] = {}
+    for tag, row in cost_by_tag.items():
+        parts = tag.split(":")
+        if len(parts) < 4 or parts[:2] == ["judge", "cmp"]:
+            continue
+        route = parts[1] if parts[0] == "judge" else parts[0]
+        usd[(route, parts[2], parts[3])] = usd.get((route, parts[2], parts[3]), 0.0) + row["usd"]
+    out = {}
+    for r in ROUTES:
+        vals = [usd.get((r, spec.key, slug), 0.0) for spec in langs for slug in slugs]
+        if any(usd.get((r, spec.key, slug)) for spec in langs for slug in slugs):
+            out[r] = round(statistics.mean(vals), 4)
+    return out
 
 
 def _reliability(store: Store, books, langs) -> list[dict]:
@@ -69,7 +99,9 @@ def _reliability(store: Store, books, langs) -> list[dict]:
 
 
 def build_report(store: Store, books, langs, result: PilotResult, medians: dict, hindi_ratios: list[float],
-                 cost_by_route: dict, judge_model: str, same_model_judge: bool) -> dict:
+                 cost_by_route: dict, judge_model: str, same_model_judge: bool,
+                 cost_by_tag: dict | None = None, part1_books=None) -> dict:
+    """part1_books: the books route A was expected to finish for (default: all `books`)."""
     entries = [e for spec in langs for b in books if (e := _book_entry(store, b, spec))]
     overview = {}
     for spec in langs:
@@ -79,6 +111,9 @@ def build_report(store: Store, books, langs, result: PilotResult, medians: dict,
             "checks_passed": sum(e["checks_passed"] for e in mine),
             "mean": {m: round(statistics.mean(e["mean"][m] for e in mine), 2) for m in judge.SCORE_METRICS} if mine else {},
         }
+    expected = books if part1_books is None else part1_books
+    missing = [{"lang": spec.key, "slug": b.slug} for spec in langs for b in expected
+               if not store.has(spec.key, b.slug, "A.scores.json")]
     calibration = {k: {"median": round(v, 3), "band": [round(v * (1 - BAND), 3), round(v * (1 + BAND), 3)]}
                    for k, v in medians.items()}
     if hindi_ratios:
@@ -88,7 +123,9 @@ def build_report(store: Store, books, langs, result: PilotResult, medians: dict,
         "judge_model": judge_model, "same_model_judge": same_model_judge,
         "overview": overview, "books": entries,
         "comparison": {spec.key: _comparison(store, books, spec) for spec in langs},
-        "cost_by_route": cost_by_route, "calibration": calibration,
+        "cost_by_route": cost_by_route,
+        "cost_per_output": _cost_per_output(cost_by_tag, langs, result.compare_books),
+        "budget_hit": result.budget_hit, "missing": missing, "calibration": calibration,
         "reliability": _reliability(store, books, langs),
         "failures": [{k: v for k, v in f.items() if k != "trace"} for f in result.failures],
         "swaps": result.swaps, "compare_books": result.compare_books,
@@ -107,14 +144,23 @@ def _table(head: list[str], rows: list[list]) -> str:
 
 def render_html(rep: dict) -> str:
     judge_note = "same-model judge (Gemini grading Gemini)" if rep["same_model_judge"] else "independent judge"
-    parts = [f"<h1>Indic translation pilot</h1><p>Judge: {_e(rep['judge_model'])} — {_e(judge_note)}. "
-             f"Generated {_e(rep['generated_at'])}.</p>", "<h2>Overview</h2>"]
+    parts = []
+    if rep.get("budget_hit") or rep.get("missing"):
+        gone = ", ".join(f"{m['lang']}/{m['slug']}" for m in rep.get("missing", [])) or "none"
+        parts.append(f"<p class=\"banner\"><strong>Partial run:</strong> "
+                     f"{'the --max-usd cap was reached. ' if rep.get('budget_hit') else ''}"
+                     f"Route A has no scores for: {_e(gone)}. Re-run to continue.</p>")
+    parts += [f"<h1>Indic translation pilot</h1><p>Judge: {_e(rep['judge_model'])} — {_e(judge_note)}. "
+              f"Generated {_e(rep['generated_at'])}.</p>", "<h2>Overview</h2>"]
     parts.append(_table(["Language", "Books", "Ship-ready", "Checks passed", *judge.SCORE_METRICS],
                         [[k, v["books"], v["ship_ready"], v["checks_passed"],
                           *[v["mean"].get(m, "") for m in judge.SCORE_METRICS]] for k, v in rep["overview"].items()]))
     parts.append(_table(["Route", "USD", "Input tokens", "Output tokens", "Minutes", "Calls"],
                         [[r, round(c["usd"], 2), c["input_tokens"], c["output_tokens"], round(c["seconds"] / 60, 1),
                           c["calls"]] for r, c in rep["cost_by_route"].items()]))
+    if rep.get("cost_per_output"):
+        parts.append("<h3>USD per book×language, comparison books</h3>")
+        parts.append(_table(["Route", "Mean USD per output"], [[r, v] for r, v in rep["cost_per_output"].items()]))
     parts.append("<h2>Per book</h2>")
     for e in rep["books"]:
         failed = [c["name"] for c in e["checks"] if not c["passed"]]
@@ -130,13 +176,19 @@ def render_html(rep: dict) -> str:
         parts.append(f"<p>Review rewrites applied: {e['review_applied']}, unapplied: {len(e['review_unapplied'])}. "
                      f"Output: <a href=\"{_e(e['md'])}\">{_e(e['md'])}</a></p></details>")
     parts.append("<h2>Route comparison</h2>")
+    parts.append(f"<p>{_e(COVERAGE_LABEL)}. Route A is the translation of that summary, so it scores well here by design.</p>")
     for lang, cmp in rep["comparison"].items():
         parts.append(f"<h3>{_e(lang)}</h3>")
         for key, metrics in cmp["pairs"].items():
             x, y = key.split("-")
             parts.append(_table([f"{key} metric", f"{x} wins", f"{y} wins", "tie"],
                                 [[m, w[x], w[y], w["tie"]] for m, w in metrics.items()]))
-        parts.append(_table(["Route", *judge.FREE_METRICS, "Key-idea coverage"],
+        if cmp.get("route_checks"):
+            parts.append("<h4>Route checks (comparison books)</h4>")
+            parts.append(_table(["Route", "Checked", "Passed", "Failed hard checks"],
+                                [[r, rc["checked"], rc["passed"], rc["failed_checks"] or ""]
+                                 for r, rc in cmp["route_checks"].items()]))
+        parts.append(_table(["Route", *judge.FREE_METRICS, COVERAGE_LABEL],
                             [[r, *[cmp["free"].get(r, {}).get(m, "") for m in judge.FREE_METRICS],
                               cmp["coverage"].get(r, "")] for r in ROUTES]))
     parts.append("<h2>Calibration</h2>")
@@ -152,7 +204,7 @@ def render_html(rep: dict) -> str:
     style = ("body{font:15px/1.5 system-ui,sans-serif;max-width:1100px;margin:24px auto;padding:0 16px;"
              "background:#fff;color:#1a1a1a}table{border-collapse:collapse;margin:8px 0 16px;width:100%;"
              "display:block;overflow-x:auto}td,th{border:1px solid #ddd;padding:4px 8px;text-align:left;"
-             "vertical-align:top}th{background:#f4f4f4}details{margin:6px 0}summary{cursor:pointer}")
+             "vertical-align:top}th{background:#f4f4f4}details{margin:6px 0}.banner{background:#fff3cd;border:1px solid #e0a800;padding:8px 12px}summary{cursor:pointer}")
     return (f"<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" "
             f"content=\"width=device-width,initial-scale=1\"><title>Indic Pilot Report</title>"
             f"<style>{style}</style></head><body>{''.join(parts)}</body></html>")

@@ -39,7 +39,7 @@ def test_cost_persisted_when_run_pilot_raises(tmp_path, monkeypatch):
         return [book], []
 
     def fake_run_pilot(llm, store, books, langs, *a, **k):
-        llm.meter.add("A:tamil:one", GEMINI_MODEL, 100, 50, 1.0)
+        llm.meter.add("A:tamil:one:one", GEMINI_MODEL, 100, 50, 1.0)
         raise RuntimeError("boom")
 
     monkeypatch.setattr(cli, "_load", fake_load)
@@ -49,3 +49,5 @@ def test_cost_persisted_when_run_pilot_raises(tmp_path, monkeypatch):
         cli.main(["--langs", "tamil", "--routes", "A", "--out", str(tmp_path)])
     saved = json.loads((tmp_path / "cost.json").read_text())
     assert saved["A"]["calls"] == 1 and saved["A"]["input_tokens"] == 100 and saved["A"]["usd"] > 0
+    by_tag = json.loads((tmp_path / "cost_by_tag.json").read_text())
+    assert by_tag["A:tamil:one:one"]["calls"] == 1 and by_tag["A:tamil:one:one"]["usd"] > 0

@@ -104,9 +104,11 @@ def main(argv=None) -> int:
     finally:
         # Persist spend even if the run raises or is interrupted, so cumulative cost stays accurate.
         cost = merge_cost(args.out / "cost.json", meter.by_route())
+        cost_by_tag = merge_cost(args.out / "cost_by_tag.json", meter.by_tag)
     medians = pilot.finalize_lengths(store, langs, books)
     rep = report.build_report(store, books, langs, result, medians, hindi, cost,
-                              llm.judge_model, llm.same_model_judge)
+                              llm.judge_model, llm.same_model_judge,
+                              cost_by_tag=cost_by_tag, part1_books=books[:args.books])
     (args.out / "failures.json").write_text(json.dumps(result.failures, ensure_ascii=False, indent=2))
     j, h = report.write_report(store, rep)
     print(f"This run: ${meter.total_usd:.2f}. Report: {h}")

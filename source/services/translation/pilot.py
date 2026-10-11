@@ -67,8 +67,8 @@ def route_text(store: Store, lang: str, slug: str, route: str) -> str:
 def run_route_a(llm, store: Store, book: Book, spec: LanguageSpec) -> None:
     lang, slug = spec.key, book.slug
     if not store.has(lang, slug, "A.json"):
-        tr = translator.translate_chapters(llm, book.chapters, spec, tag=f"A:translate:{lang}")
-        tr, log = translator.review(llm, book.chapters, tr, spec, tag=f"A:review:{lang}")
+        tr = translator.translate_chapters(llm, book.chapters, spec, tag=f"A:translate:{lang}:{slug}")
+        tr, log = translator.review(llm, book.chapters, tr, spec, tag=f"A:review:{lang}:{slug}")
         store.write(lang, slug, "A.review.json", asdict(log))
         store.write_text(lang, slug, "A.md", chapters_to_md(book, tr))
         store.write(lang, slug, "A.json", tr)          # written last: marks the step done
@@ -79,14 +79,14 @@ def run_route_a(llm, store: Store, book: Book, spec: LanguageSpec) -> None:
             "ratios": checks.length_ratios(book.chapters, tr)})
     if not store.has(lang, slug, "A.scores.json"):
         store.write(lang, slug, "A.scores.json",
-                    judge.score_book(llm, book.chapters, tr, spec, tag=f"judge:A:{lang}"))
+                    judge.score_book(llm, book.chapters, tr, spec, tag=f"judge:A:{lang}:{slug}"))
 
 
 def _summary_route(llm, store, book, spec, route: str, source_text: str) -> None:
     lang, slug = spec.key, book.slug
     if not store.has(lang, slug, f"{route}.json"):
         ideas, summary = generate_summary(source_text, output_language=spec,
-                                          call=llm.summary_call(f"{route}:summarise:{lang}"))
+                                          call=llm.summary_call(f"{route}:summarise:{lang}:{slug}"))
         store.write_text(lang, slug, f"{route}.md", summary)
         store.write(lang, slug, f"{route}.json", {"key_ideas": ideas, "summary": summary})
     if not store.has(lang, slug, f"{route}.checks.json"):
@@ -99,7 +99,7 @@ def run_route_b(llm, store: Store, book: Book, spec: LanguageSpec, book_text: st
     lang, slug = spec.key, book.slug
     if not store.has(lang, slug, "B.book.txt"):
         store.write_text(lang, slug, "B.book.txt",
-                         translator.translate_book_text(llm, book_text, spec, tag=f"B:book:{lang}"))
+                         translator.translate_book_text(llm, book_text, spec, tag=f"B:book:{lang}:{slug}"))
     _summary_route(llm, store, book, spec, "B", store.read_text(lang, slug, "B.book.txt"))
 
 
@@ -114,10 +114,10 @@ def run_compare(llm, store: Store, book: Book, spec: LanguageSpec, routes: set[s
     for r in present:
         text = route_text(store, lang, slug, r)
         if not store.has(lang, slug, f"{r}.free.json"):
-            store.write(lang, slug, f"{r}.free.json", judge.score_free(llm, text, spec, tag=f"judge:{r}:{lang}"))
+            store.write(lang, slug, f"{r}.free.json", judge.score_free(llm, text, spec, tag=f"judge:{r}:{lang}:{slug}"))
         if not store.has(lang, slug, f"{r}.coverage.json"):
             store.write(lang, slug, f"{r}.coverage.json",
-                        judge.key_idea_coverage(llm, ideas, text, spec, tag=f"judge:{r}:{lang}"))
+                        judge.key_idea_coverage(llm, ideas, text, spec, tag=f"judge:{r}:{lang}:{slug}"))
     done = store.read(lang, slug, "compare.json") if store.has(lang, slug, "compare.json") else {}
     for i, x in enumerate(present):
         for y in present[i + 1:]:
@@ -127,7 +127,7 @@ def run_compare(llm, store: Store, book: Book, spec: LanguageSpec, routes: set[s
             rng = random.Random(f"{seed}:{lang}:{slug}:{key}")
             done[key] = judge.compare(llm, ideas, route_text(store, lang, slug, x),
                                       route_text(store, lang, slug, y), spec,
-                                      rng=rng, labels=(x, y), tag=f"judge:cmp:{lang}")
+                                      rng=rng, labels=(x, y), tag=f"judge:cmp:{lang}:{slug}")
             store.write(lang, slug, "compare.json", done)
 
 
@@ -151,7 +151,7 @@ def rerun_reliability(llm, store: Store, langs: list[LanguageSpec], books: list[
         if not store.has(spec.key, book.slug, "A.scores.rerun.json"):
             tr = store.read(spec.key, book.slug, "A.json")
             store.write(spec.key, book.slug, "A.scores.rerun.json",
-                        judge.score_book(llm, book.chapters, tr, spec, tag=f"judge:rerun:{spec.key}"))
+                        judge.score_book(llm, book.chapters, tr, spec, tag=f"judge:rerun:{spec.key}:{book.slug}"))
 
 
 @dataclass

@@ -89,6 +89,20 @@ def test_full_pilot_runs_all_routes_and_compare(tmp_path):
     assert not store.has("tamil", "two", "B.json")
 
 
+def test_every_cost_tag_carries_the_book_slug(tmp_path):
+    llm = _llm()
+    books = [_book("one", "SUM-1"), _book("two", "SUM-2")]
+    pilot.run_pilot(llm, pilot.Store(tmp_path), books, [TA], compare_n=1, routes={"A", "B", "C"},
+                    book_text_fn=lambda b: "english book text " * 50, workers=1)
+    tags = set(llm.meter.by_tag)
+    assert all(len(t.split(":")) == 4 and t.split(":")[2] == "tamil" and t.split(":")[3] in ("one", "two")
+               for t in tags), tags
+    for want in ("A:translate:tamil:one", "A:review:tamil:one", "B:book:tamil:one", "B:summarise:tamil:one",
+                 "C:summarise:tamil:one", "judge:A:tamil:one", "judge:B:tamil:one", "judge:cmp:tamil:one"):
+        assert want in tags, want
+    assert any(t.startswith("judge:rerun:tamil:") for t in tags)
+
+
 def test_one_failing_book_does_not_stop_others(tmp_path):
     store, llm = pilot.Store(tmp_path), _llm(fail_slug="Two")
     books = [_book("one", "SUM-1"), _book("two", "SUM-2")]
