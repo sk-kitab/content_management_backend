@@ -27,3 +27,4 @@ librosa>=0.10.2
 pyloudnorm>=0.1.1
 indic-transliteration>=2.3
 # optional: resemblyzer (voice-similarity QC; pulls torch) — pip install resemblyzer
+anthropic>=1.11
