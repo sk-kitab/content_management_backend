@@ -90,6 +90,14 @@ def _default_claude_factory():
     return anthropic.Anthropic()
 
 
+def _finish_name(r) -> str | None:
+    cands = getattr(r, "candidates", None)
+    if not cands:
+        return None
+    fr = cands[0].finish_reason
+    return None if fr is None else getattr(fr, "name", str(fr))
+
+
 class LLM:
     def __init__(self, meter: CostMeter, judge_model: str | None = None,
                  gemini_factory: Callable | None = None, claude_factory: Callable | None = None,
@@ -111,7 +119,7 @@ class LLM:
         if not keys:
             raise LLMError("GOOGLE_GENAI_API_KEY is not set")
         last: Exception | None = None
-        for key in keys:
+        for ki, key in enumerate(keys):
             client = self._gemini_factory(key)
             for attempt in range(3):
                 self.meter.check()
@@ -125,15 +133,19 @@ class LLM:
                             response_mime_type="application/json" if _json else None))
                 except Exception as e:  # rate limits, 5xx, timeouts
                     last = e
+                else:
+                    u = r.usage_metadata
+                    out_tokens = (u.candidates_token_count or 0) + (getattr(u, "thoughts_token_count", 0) or 0)
+                    self.meter.add(tag, GEMINI_MODEL, u.prompt_token_count or 0, out_tokens,
+                                   time.monotonic() - start)
+                    finish = _finish_name(r)
+                    if finish == "MAX_TOKENS":
+                        raise LLMError("output truncated (MAX_TOKENS)")
+                    if r.text and finish in (None, "STOP"):
+                        return r.text
+                    last = LLMError(f"unusable response (finish_reason={finish}, empty={not r.text})")
+                if not (ki == len(keys) - 1 and attempt == 2):
                     self._sleep(5 * 2 ** attempt)
-                    continue
-                u = r.usage_metadata
-                out_tokens = (u.candidates_token_count or 0) + (getattr(u, "thoughts_token_count", 0) or 0)
-                self.meter.add(tag, GEMINI_MODEL, u.prompt_token_count or 0, out_tokens,
-                               time.monotonic() - start)
-                if r.text:
-                    return r.text
-                last = LLMError("empty response")
         raise LLMError(f"Gemini failed on every key: {last}")
 
     def gemini_json(self, prompt: str, system: str, temperature: float, *, tag: str) -> Any:

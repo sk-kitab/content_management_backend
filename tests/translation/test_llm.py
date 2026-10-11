@@ -27,8 +27,9 @@ def test_meter_groups_by_route_and_enforces_cap():
 
 
 class _GenaiResp:
-    def __init__(self, text, pin=100, pout=50, thoughts=10):
+    def __init__(self, text, pin=100, pout=50, thoughts=10, finish="STOP"):
         self.text = text
+        self.candidates = [SimpleNamespace(finish_reason=SimpleNamespace(name=finish))]
         self.usage_metadata = SimpleNamespace(
             prompt_token_count=pin, candidates_token_count=pout, thoughts_token_count=thoughts)
 
@@ -43,6 +44,8 @@ def _factory(script):
             item = script.pop(0)
             if isinstance(item, Exception):
                 raise item
+            if isinstance(item, tuple):
+                return _GenaiResp(*item[:1], finish=item[1])
             return _GenaiResp(item)
         return SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
     return factory, calls
@@ -56,6 +59,39 @@ def test_gemini_retries_then_falls_back_to_second_key(monkeypatch):
     assert llm.gemini("p", "s", 0.5, tag="A:x") == "ok"
     assert [k for k, _ in calls] == ["k1", "k1", "k1", "k2"]
     assert llm.meter.by_tag["A:x"]["output_tokens"] == 60  # candidates + thoughts
+
+
+def test_gemini_max_tokens_raises_immediately_without_retry_and_is_metered(monkeypatch):
+    monkeypatch.setenv("GOOGLE_GENAI_API_KEY", "k1")
+    monkeypatch.setenv("GOOGLE_GENAI_API_KEY1", "k2")
+    factory, calls = _factory([("partial", "MAX_TOKENS"), "ok"])
+    sleeps = []
+    llm = LLM(CostMeter(), judge_model="gemini-2.5-pro", gemini_factory=factory, sleep=sleeps.append)
+    with pytest.raises(LLMError, match="MAX_TOKENS"):
+        llm.gemini("p", "s", 0.5, tag="A:x")
+    assert len(calls) == 1 and sleeps == []
+    assert llm.meter.by_tag["A:x"]["calls"] == 1
+
+
+def test_gemini_safety_stop_counts_as_failed_attempt_then_retries(monkeypatch):
+    monkeypatch.setenv("GOOGLE_GENAI_API_KEY", "k1")
+    monkeypatch.delenv("GOOGLE_GENAI_API_KEY1", raising=False)
+    factory, calls = _factory([("blocked", "SAFETY"), "ok"])
+    sleeps = []
+    llm = LLM(CostMeter(), judge_model="gemini-2.5-pro", gemini_factory=factory, sleep=sleeps.append)
+    assert llm.gemini("p", "s", 0.5, tag="A:x") == "ok"
+    assert len(calls) == 2 and sleeps == [5]
+
+
+def test_gemini_safety_every_attempt_raises_and_skips_final_sleep(monkeypatch):
+    monkeypatch.setenv("GOOGLE_GENAI_API_KEY", "k1")
+    monkeypatch.delenv("GOOGLE_GENAI_API_KEY1", raising=False)
+    factory, calls = _factory([("x", "SAFETY")] * 3)
+    sleeps = []
+    llm = LLM(CostMeter(), judge_model="gemini-2.5-pro", gemini_factory=factory, sleep=sleeps.append)
+    with pytest.raises(LLMError):
+        llm.gemini("p", "s", 0.5, tag="A:x")
+    assert len(calls) == 3 and sleeps == [5, 10]
 
 
 def test_gemini_raises_after_all_keys_fail(monkeypatch):
