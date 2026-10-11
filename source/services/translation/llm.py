@@ -45,7 +45,8 @@ class CostMeter:
 
     @property
     def total_usd(self) -> float:
-        return sum(row["usd"] for row in self.by_tag.values())
+        with self._lock:
+            return sum(row["usd"] for row in self.by_tag.values())
 
     def check(self) -> None:
         if self.total_usd >= self.max_usd:
@@ -63,11 +64,12 @@ class CostMeter:
 
     def by_route(self) -> dict[str, dict]:
         out: dict[str, dict] = {}
-        for tag, row in self.by_tag.items():
-            agg = out.setdefault(tag.split(":", 1)[0],
-                                 {"input_tokens": 0, "output_tokens": 0, "usd": 0.0, "seconds": 0.0, "calls": 0})
-            for k in agg:
-                agg[k] += row[k]
+        with self._lock:
+            for tag, row in self.by_tag.items():
+                agg = out.setdefault(tag.split(":", 1)[0],
+                                     {"input_tokens": 0, "output_tokens": 0, "usd": 0.0, "seconds": 0.0, "calls": 0})
+                for k in agg:
+                    agg[k] += row[k]
         return out
 
 

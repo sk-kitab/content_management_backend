@@ -121,3 +121,42 @@ def test_claude_refusal_raises():
     llm = LLM(CostMeter(), judge_model="claude-opus-5-5", claude_factory=lambda: client)
     with pytest.raises(LLMError):
         llm.judge_json("p", "s", {"type": "object"}, tag="judge:x")
+
+
+def test_meter_reads_are_safe_during_concurrent_adds():
+    import threading
+
+    m = CostMeter()
+    errors: list[BaseException] = []
+    stop = threading.Event()
+    n_threads, per_thread = 4, 300
+
+    def writer(t):
+        try:
+            for i in range(per_thread):
+                m.add(f"A:w{t}:{i}", "gemini-2.5-pro", 10, 10, 0.0)  # every add is a new tag
+        except BaseException as e:
+            errors.append(e)
+
+    def reader():
+        try:
+            while not stop.is_set():
+                m.check()
+                m.by_route()
+                m.total_usd
+        except BaseException as e:
+            errors.append(e)
+
+    r = threading.Thread(target=reader)
+    writers = [threading.Thread(target=writer, args=(t,)) for t in range(n_threads)]
+    r.start()
+    for w in writers:
+        w.start()
+    for w in writers:
+        w.join()
+    stop.set()
+    r.join()
+
+    assert errors == []
+    assert m.by_route()["A"]["calls"] == n_threads * per_thread
+    assert len(m.by_tag) == n_threads * per_thread
