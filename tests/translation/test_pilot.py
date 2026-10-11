@@ -125,3 +125,31 @@ def test_budget_cap_stops_and_flags(tmp_path):
 def test_estimate_route_b_costs_more_than_c():
     est = pilot.estimate_usd([_book()], [TA], compare_n=1, routes={"A", "B", "C"}, book_words={"SUM-1": 80_000})
     assert est["B"] > est["C"] > 0 and est["A"] > 0
+
+
+def test_failed_route_a_is_not_retried_in_part_2(tmp_path):
+    store, llm = pilot.Store(tmp_path), _llm(fail_slug="Two")
+    book = _book("two", "SUM-2")
+    book.chapters[0]["title"] = "What you'll learn Two"
+    res = pilot.run_pilot(llm, store, [book], [TA], compare_n=1, routes={"A"},
+                          book_text_fn=lambda b: "", workers=1)
+    assert [f["step"] for f in res.failures].count("A") == 1
+    assert res.compare_books == ["two"]
+    translate_calls = [t for _, t, _ in llm.calls if t.startswith("A:translate")]
+    assert len(translate_calls) == 1
+
+
+def test_budget_hit_in_part_1_skips_pdf_fetch(tmp_path):
+    store = pilot.Store(tmp_path)
+    llm = _llm(meter=CostMeter(max_usd=0.02))      # cap is hit during Part 1 route A
+    fetched = []
+
+    def text(b):
+        fetched.append(b.slug)
+        return "english book text " * 50
+    res = pilot.run_pilot(llm, store, [_book("one", "SUM-1")], [TA], compare_n=1, routes={"A", "B", "C"},
+                          book_text_fn=text, workers=1)
+    assert res.budget_hit
+    assert fetched == []
+    assert res.compare_books == []
+    assert res.swaps == []

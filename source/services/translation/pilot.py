@@ -188,11 +188,14 @@ def run_pilot(llm, store: Store, books: list[Book], langs: list[LanguageSpec], c
     with ThreadPoolExecutor(max(workers, 1)) as pool:
         list(pool.map(lambda job: _guard(result, "A", job[1].key, job[0].slug,
                                          lambda: run_route_a(llm, store, job[0], job[1])), jobs))
+    if result.budget_hit:
+        return result
+    failed_a = {(f["lang"], f["slug"]) for f in result.failures if f["step"] == "A"}
 
     # Part 2: the top books with a readable PDF, in ranking order; a missing PDF swaps in the next book.
     texts: dict[str, str] = {}
     for b in books:
-        if len(texts) >= compare_n:
+        if len(texts) >= compare_n or result.budget_hit:
             break
         try:
             texts[b.slug] = book_text_fn(b) if routes & {"B", "C"} else ""
@@ -201,7 +204,8 @@ def run_pilot(llm, store: Store, books: list[Book], langs: list[LanguageSpec], c
             result.swaps.append({"skipped": b.slug, "reason": str(e)})
     for b in [b for b in books if b.slug in texts]:
         for s in langs:
-            _guard(result, "A", s.key, b.slug, lambda: run_route_a(llm, store, b, s))
+            if (s.key, b.slug) not in failed_a:       # a Part 1 failure is not retried (no duplicate paid call)
+                _guard(result, "A", s.key, b.slug, lambda: run_route_a(llm, store, b, s))
             if "B" in routes:
                 _guard(result, "B", s.key, b.slug, lambda: run_route_b(llm, store, b, s, texts[b.slug]))
             if "C" in routes:
