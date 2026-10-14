@@ -60,24 +60,39 @@ async def select_books(s, n: int | None, only: str | None) -> list[tuple[str, in
     return [(lid, _chars(ch)) for lid, ch in (await s.execute(q)).all()]
 
 
-async def select_stale(s, langs: list[str]) -> list[tuple[str, str]]:
+async def select_stale(s, langs: list[str], *, write: bool) -> list[tuple[str, str, int]]:
+    """(linear_id, lang, translatable chars) for each stale pair. write=True persists the stale marks first
+    (store.refresh_stale commits); write=False only reads and never commits or mutates ORM rows."""
     ids = [r for (r,) in (await s.execute(select(Translation.linear_id).distinct()))]
+    triples = []
     for lid in ids:
-        await store.refresh_stale(s, lid)
-    pairs = []
-    for lid in ids:
+        if write:
+            await store.refresh_stale(s, lid)
+        en = await store.load_english(s, lid)
+        has_en = en is not None and bool(en.summary_chapters)
+        h = segment.book_hash(segment.segment(en.summary_chapters)) if has_en else None
+        chars = _chars(en.summary_chapters) if has_en else 0
         for t in await store.latest_all(s, lid):
-            if t.status == "stale" and t.language in langs:
-                pairs.append((lid, t.language))
-    return pairs
+            if t.language not in langs:
+                continue
+            drifted = h is not None and t.status in ("ready", "needs_review") and t.source_hash != h
+            if t.status == "stale" or drifted:
+                triples.append((lid, t.language, chars))
+    return triples
 
 
-def estimate(books: list[tuple[str, int]], langs: list[str]) -> dict:
-    chars = sum(c for _, c in books)
-    pairs = len(books) * len(langs)
-    sarvam = chars * len(langs) * 2 * 1.1 / 10_000 * SARVAM_USD_PER_10K_CHARS   # forward + back, +10% retries
-    llm = pairs * EST_LLM_USD_PER_PAIR
-    return {"books": len(books), "pairs": pairs, "chars": chars, "sarvam_usd": round(sarvam, 2),
+def estimate(books: list[tuple[str, int]], langs: list[str], pairs: list[tuple[str, str]] | None = None) -> dict:
+    if pairs is None:
+        chars = sum(c for _, c in books)
+        n_pairs = len(books) * len(langs)
+        sarvam = chars * len(langs) * 2 * 1.1 / 10_000 * SARVAM_USD_PER_10K_CHARS   # forward + back, +10% retries
+    else:
+        by_lid = dict(books)
+        chars = sum(by_lid[lid] for lid, _ in pairs)   # each explicit pair costed once, for its own language
+        n_pairs = len(pairs)
+        sarvam = chars * 2 * 1.1 / 10_000 * SARVAM_USD_PER_10K_CHARS
+    llm = n_pairs * EST_LLM_USD_PER_PAIR
+    return {"books": len(books), "pairs": n_pairs, "chars": chars, "sarvam_usd": round(sarvam, 2),
             "llm_usd": round(llm, 2), "total_usd": round(sarvam + llm, 2)}
 
 
@@ -95,7 +110,8 @@ def summarize(results) -> str:
         c = Counter("skipped" if r.skipped else r.status for r in rs)
         cost = sum(r.cost_usd for r in rs if not r.skipped)
         lines.append(f"{lang:10} " + " ".join(f"{k}={v}" for k, v in sorted(c.items())) + f"  ${cost:.2f}")
-    reasons = Counter(r.split(":", 1)[0] for x in results if not x.skipped for r in x.reasons)
+    reasons = Counter(r.split(":", 1)[0] for x in results if not x.skipped and x.status == "needs_review"
+                      for r in x.reasons)
     if reasons:
         lines.append("top reasons: " + ", ".join(f"{k} ×{v}" for k, v in reasons.most_common(10)))
     lines.append(f"total ${sum(r.cost_usd for r in results if not r.skipped):.2f}")
@@ -119,39 +135,56 @@ async def main(argv) -> int:
     a = parse_args(argv)
     async with SessionLocal() as s:
         if a.stale:
-            pairs = await select_stale(s, a.langs)
-            books = [(lid, 0) for lid in dict.fromkeys(lid for lid, _ in pairs)]
+            triples = await select_stale(s, a.langs, write=not a.dry_run)
+            books = list(dict((lid, c) for lid, _, c in triples).items())
+            pairs = [(lid, lang) for lid, lang, _ in triples]
         else:
             books = await select_books(s, a.books, a.only)
             pairs = [(lid, lang) for lid, _ in books for lang in a.langs]
     if a.dry_run:
         print(f"{len(pairs)} book×language pairs: {[lid for lid, _ in books][:20]}{' …' if len(books) > 20 else ''}")
-        print(estimate(books, a.langs))
+        print(estimate(books, a.langs, pairs=pairs if a.stale else None))
         return 0
 
     deps = engine.build_deps(a.max_usd)
     sem = asyncio.Semaphore(a.concurrency)
     stop = asyncio.Event()
 
+    not_started: set[tuple[str, str]] = set()
+
     async def one(lid, lang):
         async with sem:
             if stop.is_set():
+                not_started.add((lid, lang))
                 return engine.TranslationResult(lid, lang, "failed", ["not started: run stopped"])
             try:
                 r = await engine.run(SessionLocal, deps, lid, lang, force=a.force)
-            except (BudgetExceeded, SarvamQuotaError) as e:
+            except BudgetExceeded:
                 stop.set()
-                return engine.TranslationResult(lid, lang, "failed", [f"{type(e).__name__}: {e}"])
+                return engine.TranslationResult(lid, lang, "failed", ["budget"])
+            except SarvamQuotaError as e:
+                stop.set()
+                return engine.TranslationResult(lid, lang, "failed", [f"sarvam_quota: {e}"])
             except Exception as e:
                 return engine.TranslationResult(lid, lang, "failed", [f"error: {e}"])
             print(f"{lid} {lang}: {'skipped ' if r.skipped else ''}{r.status} ${r.cost_usd:.2f} {r.reasons[:3]}",
                   flush=True)
             return r
 
-    results = await asyncio.gather(*(one(lid, lang) for lid, lang in pairs))
+    results = list(await asyncio.gather(*(one(lid, lang) for lid, lang in pairs)))
+    if not_started:
+        async with SessionLocal() as s:
+            for lid, lang in sorted(not_started):
+                en = await store.load_english(s, lid)
+                h = segment.book_hash(segment.segment(en.summary_chapters)) if en and en.summary_chapters else ""
+                await store.save_failed(s, linear_id=lid, lang=lang, source_hash=h, reason="budget", cost_usd=0.0)
+        for r in results:
+            if (r.linear_id, r.lang) in not_started:
+                r.reasons = ["budget"]
     print(summarize(results))
     print(await _distributions(pairs))
-    return 1 if stop.is_set() else 0
+    failed = any(not r.skipped and r.status == "failed" for r in results)
+    return 1 if stop.is_set() or failed else 0
 
 
 if __name__ == "__main__":
