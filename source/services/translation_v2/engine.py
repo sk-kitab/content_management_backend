@@ -1,16 +1,22 @@
 """Translation v2 engine. translate_book is the sync core (all API work, no DB); run() wraps it with Neon I/O."""
+import asyncio
 import hashlib
 import json
 import os
 import shutil
-from dataclasses import dataclass, field  # noqa: F401  (field is used by Task 10)
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from dotenv import load_dotenv
+
 from source.services.translation.languages import get as get_spec
-from source.services.translation.llm import CostMeter
-from source.services.translation_v2 import entities, glossary, mask, postedit, qa, refine, segment
-from source.services.translation_v2.config import DRIFT_MIN, ENGINE_VERSION, SARVAM_CODES
+from source.services.translation.llm import BudgetExceeded, CostMeter, LLM
+from source.services.translation_v2 import entities, glossary, mask, postedit, qa, refine, segment, store
+from source.services.translation_v2.config import (BACKEND, DRIFT_MIN, ENGINE_VERSION, ENTITY_DIR, GLOSSARY_DIR,
+                                                   SARVAM_CODES, WORK_DIR)
+from source.services.translation_v2.embed import GeminiEmbedder
+from source.services.translation_v2.sarvam import SarvamClient, SarvamQuotaError
 
 
 @dataclass
@@ -230,3 +236,59 @@ def translate_book(deps: Deps, *, linear_id: str, title: str, author: str | None
               "checks": qa.v1.to_json(checks), "unjudged": unjudged, "refined": sorted(refined)}
     return BookOutput(status, reasons, scores, rows_out, segment.assemble(paras, final, spec),
                       rend.get(title, title), rend.get(author, author) if author else None, segment.book_hash(paras))
+
+
+@dataclass
+class TranslationResult:
+    linear_id: str
+    lang: str
+    status: str
+    reasons: list[str] = field(default_factory=list)
+    version: int | None = None
+    cost_usd: float = 0.0
+    skipped: bool = False
+
+
+def build_deps(max_usd: float = float("inf")) -> Deps:
+    load_dotenv(BACKEND / ".env")   # LLM/Sarvam read keys from os.environ
+    meter = CostMeter(max_usd=max_usd)
+    return Deps(llm=LLM(meter), sarvam=SarvamClient(meter), embedder=GeminiEmbedder(), meter=meter,
+                glossary_dir=GLOSSARY_DIR, entity_dir=ENTITY_DIR, work_dir=WORK_DIR)
+
+
+async def run(session_factory, deps: Deps, linear_id: str, lang: str, *, force: bool = False) -> TranslationResult:
+    async with session_factory() as s:
+        en = await store.load_english(s, linear_id)
+        if en is None or not en.summary_chapters:
+            raise ValueError(f"No English summary_chapters for {linear_id}")
+        h = segment.book_hash(segment.segment(en.summary_chapters))
+        last = await store.latest(s, linear_id, lang)
+        if last and not force and last.status in ("ready", "needs_review") and last.source_hash == h:
+            return TranslationResult(linear_id, lang, last.status, last.reasons or [], last.version,
+                                     float(last.cost_usd or 0), skipped=True)
+        base = None if force else await store.latest(s, linear_id, lang, statuses=store.SUCCESS)
+        prev = await store.paragraph_dicts(s, base.id) if base else None
+
+    cache = WorkCache(deps.work_dir / linear_id / lang)
+    before = pair_cost(deps.meter, linear_id, lang)
+    try:
+        out = await asyncio.to_thread(translate_book, deps, linear_id=linear_id, title=en.title, author=en.author,
+                                      chapters=en.summary_chapters, lang=lang, prev=prev, cache=cache)
+    except (BudgetExceeded, SarvamQuotaError) as e:
+        async with session_factory() as s:
+            await store.save_failed(s, linear_id=linear_id, lang=lang, source_hash=h,
+                                    reason="budget" if isinstance(e, BudgetExceeded) else f"sarvam_quota: {e}",
+                                    cost_usd=pair_cost(deps.meter, linear_id, lang) - before)
+        raise
+    except Exception as e:
+        async with session_factory() as s:
+            t = await store.save_failed(s, linear_id=linear_id, lang=lang, source_hash=h, reason=f"error: {e}",
+                                        cost_usd=pair_cost(deps.meter, linear_id, lang) - before)
+        return TranslationResult(linear_id, lang, "failed", [f"error: {e}"], t.version)
+
+    cost = pair_cost(deps.meter, linear_id, lang) - before
+    async with session_factory() as s:
+        en = await store.load_english(s, linear_id)
+        t = await store.save_version(s, english=en, lang=lang, out=out, cost_usd=cost)
+    cache.clear()
+    return TranslationResult(linear_id, lang, out.status, out.reasons, t.version, cost)

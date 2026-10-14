@@ -132,3 +132,40 @@ class JourneyBook(Base):
     book_order: Mapped[int] = mapped_column(Integer, default=0)
     search_title: Mapped[str | None] = mapped_column(Text)
     summary_title: Mapped[str | None] = mapped_column(Text)
+
+
+class Translation(Base):
+    __tablename__ = "translations"
+    __table_args__ = (UniqueConstraint("linear_id", "language", "version"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    linear_id: Mapped[str] = mapped_column(Text, nullable=False)
+    language: Mapped[str] = mapped_column(Text, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    reasons: Mapped[list | None] = mapped_column(JSONB)
+    source_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    engine_version: Mapped[str] = mapped_column(Text, nullable=False)
+    scores: Mapped[dict | None] = mapped_column(JSONB)
+    cost_usd: Mapped[float | None] = mapped_column(Float)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class TranslationParagraph(Base):
+    __tablename__ = "translation_paragraphs"
+    __table_args__ = (UniqueConstraint("translation_id", "para_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    translation_id: Mapped[int] = mapped_column(ForeignKey("translations.id", ondelete="CASCADE"), nullable=False)
+    para_id: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    source_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    source_text: Mapped[str] = mapped_column(Text, nullable=False)
+    sarvam_text: Mapped[str | None] = mapped_column(Text)
+    postedit_text: Mapped[str | None] = mapped_column(Text)
+    final_text: Mapped[str] = mapped_column(Text, nullable=False)
+    back_translation: Mapped[str | None] = mapped_column(Text)
+    drift: Mapped[float | None] = mapped_column(Float)
+    issues: Mapped[list | None] = mapped_column(JSONB)
+    refined: Mapped[bool] = mapped_column(Boolean, default=False)
