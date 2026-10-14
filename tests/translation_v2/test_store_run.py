@@ -7,7 +7,7 @@ from sqlalchemy import delete, select, text
 from source.database import SessionLocal
 from source.models import Summary, Translation, TranslationParagraph
 from source.services.translation_v2 import engine, store
-from tests.translation_v2.test_engine import make, translated_ids  # noqa: F401  (fixture)
+from tests.translation_v2.test_engine import make, translated_ids  # noqa: F401  (make is a pytest fixture)
 
 pytestmark = pytest.mark.asyncio
 

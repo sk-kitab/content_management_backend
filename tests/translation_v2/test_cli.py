@@ -23,7 +23,6 @@ def test_estimate():
     e = cli.estimate([("A", 10_000), ("B", 30_000)], ["tamil", "odia"])
     assert e["pairs"] == 4 and e["chars"] == 80_000
     assert e["total_usd"] == round(4 * cli.EST_LLM_USD_PER_PAIR, 2)
-    assert "sarvam_usd" not in e
 
 
 def test_summarize():

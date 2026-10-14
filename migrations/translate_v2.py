@@ -2,7 +2,7 @@
 """
 Translation v2 bulk runner: English summaries in Neon → 8 Indian languages via Gemini 2.5 Pro,
 gated by checks, Gemini Flash back-translation drift and an Opus MQM judge.
-Spec: docs/superpowers/specs/2026-10-14-translation-v2-sarvam-design.md
+Architecture: https://claude.ai/code/artifact/114602c9-5664-4704-9d64-cacca7d14650
 
 Usage (from backend/):
     python -m migrations.translate_v2 --langs all --books 10 --dry-run

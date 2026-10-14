@@ -44,6 +44,7 @@ def test_system_prompt_has_register_rule():
 
     translate.translate_chapter(FakeLLM({"translate": responder}), get("tamil"), ROWS, {}, {}, tag=TAG)
     assert "simple, warm, spoken" in seen["system"] and "Tamil" in seen["system"]
+    assert "This replaces the Input/Output format above" in seen["system"]
 
 
 def test_returned_context_id_is_a_mismatch_and_dropped_by_retry():
@@ -66,6 +67,10 @@ def test_mismatch_retries_then_splits_in_half():
     asked = [editable_ids(c[2]) for c in llm.calls]
     assert asked == [["c1.p1", "c1.p2"], ["c1.p1", "c1.p2"], ["c1.p1"], ["c1.p2"]]
     assert all(payload(c[2])["paragraphs"][0] == ROWS[0] for c in llm.calls)   # context kept in every half
+    second_half = {r["id"]: r for r in payload(llm.calls[3][2])["paragraphs"]}
+    assert second_half["c1.p1"] == {**ROWS[1], "editable": False, "current": "மொழி c1.p1"}   # fresh first half
+    first_half = {r["id"]: r for r in payload(llm.calls[2][2])["paragraphs"]}
+    assert first_half["c1.p2"] == {**ROWS[2], "editable": False}                       # other half as context
 
 
 def test_empty_text_and_llm_error_count_as_failures():
@@ -99,3 +104,35 @@ def test_no_editable_rows_makes_no_call():
     llm = FakeLLM({})
     assert translate.translate_chapter(llm, get("tamil"), ROWS[:1], {}, {}, tag=TAG) == {}
     assert llm.calls == []
+
+
+def test_truncation_skips_full_retry_and_splits():
+    def responder(p, s):
+        ids = editable_ids(p)
+        if len(ids) > 1:
+            raise LLMError("output truncated (MAX_TOKENS)")
+        return {"paragraphs": {ids[0]: "x"}}
+
+    llm = FakeLLM({"translate": responder})
+    assert translate.translate_chapter(llm, get("tamil"), ROWS, {}, {}, tag=TAG) == {"c1.p1": "x", "c1.p2": "x"}
+    assert [editable_ids(c[2]) for c in llm.calls] == [["c1.p1", "c1.p2"], ["c1.p1"], ["c1.p2"]]
+
+
+def test_single_editable_paragraph_split_tries_it_once_more():
+    llm = FakeLLM({"translate": lambda p, s: {"paragraphs": {}}})
+    with pytest.raises(translate.TranslationError, match="c1.p1"):
+        translate.translate_chapter(llm, get("tamil"), ROWS[:2], {}, {}, tag=TAG)
+    assert [editable_ids(c[2]) for c in llm.calls] == [["c1.p1"]] * 3
+
+
+def test_odd_count_splits_one_then_two():
+    rows = ROWS + [{"id": "c1.p3", "english": "Body three.", "editable": True, "current": None}]
+
+    def responder(p, s):
+        ids = editable_ids(p)
+        return {"paragraphs": {i: f"மொழி {i}" for i in ids[:2]}}       # drops anything past two
+
+    llm = FakeLLM({"translate": responder})
+    out = translate.translate_chapter(llm, get("tamil"), rows, {}, {}, tag=TAG)
+    assert out == {i: f"மொழி {i}" for i in ("c1.p1", "c1.p2", "c1.p3")}
+    assert [editable_ids(c[2]) for c in llm.calls][2:] == [["c1.p1"], ["c1.p2", "c1.p3"]]

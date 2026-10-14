@@ -1,4 +1,4 @@
-"""Settings for translation v2. Spec: docs/superpowers/specs/2026-10-14-translation-v2-sarvam-design.md"""
+"""Settings for translation v2. Architecture: https://claude.ai/code/artifact/114602c9-5664-4704-9d64-cacca7d14650"""
 from pathlib import Path
 
 ENGINE_VERSION = "tv2-2026-10-14.2"   # bump when a prompt or model changes
