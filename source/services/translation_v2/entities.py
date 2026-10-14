@@ -1,0 +1,98 @@
+"""Book entities (names, brands, titles, terms) and how each is written in a target language."""
+import json
+import re
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from source.services.translation.languages import LanguageSpec
+from source.services.translation_v2.config import ENGINE_VERSION
+from source.services.translation_v2.glossary import Glossary
+
+TYPES = ("person", "brand", "work_title", "place", "term")
+LATIN = re.compile(r"[A-Za-z][A-Za-z0-9'’-]*")
+
+EXTRACT_SYSTEM = (
+    "Extract named things from an English book summary so a translator can handle them consistently. "
+    "Types: person, brand (products, companies, certifications), work_title (books, films, studies), place, "
+    "term (technical or medical words). Copy each text exactly as it appears. Also list up to 15 recurring "
+    "abstract concepts (e.g. 'habit loop', 'detachment') as 'concepts'.")
+RENDER_SYSTEM = (
+    "For each English name or term give: 'translit' = how it is written in {script} script by sound; "
+    "'native' = the everyday {name} word for it if one exists, else an empty string.")
+
+
+@dataclass
+class BookEntities:
+    title: str
+    author: str | None
+    entities: list[dict]
+    concepts: list[str]
+
+    def mask_texts(self) -> list[str]:
+        return [e["text"] for e in self.entities] + ([self.title] if self.title else [])
+
+
+def _cached(path: Path, compute):
+    if path.exists():
+        d = json.loads(path.read_text(encoding="utf-8"))
+        if d.get("engine_version") == ENGINE_VERSION:
+            return d["value"]
+    value = compute()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"engine_version": ENGINE_VERSION, "value": value}, ensure_ascii=False), encoding="utf-8")
+    return value
+
+
+def extract(llm, linear_id: str, title: str, author: str | None, english_text: str, cache_dir: Path,
+            *, tag: str) -> BookEntities:
+    def compute():
+        prompt = ('Return JSON {"entities": [{"text", "type"}], "concepts": [str]}.\n\nINPUT:\n' + english_text)
+        resp = llm.gemini_json(prompt, EXTRACT_SYSTEM, 0.1, tag=tag)
+        seen, ents = set(), []
+        for e in resp.get("entities") or []:
+            t, ty = (e.get("text") or "").strip(), e.get("type")
+            if t and ty in TYPES and t not in seen and t in english_text:
+                seen.add(t)
+                ents.append({"text": t, "type": ty})
+        concepts = [c.strip() for c in resp.get("concepts") or [] if isinstance(c, str) and c.strip()]
+        return asdict(BookEntities(title, author, ents, concepts))
+
+    return BookEntities(**_cached(Path(cache_dir) / f"{linear_id}.json", compute))
+
+
+def _apply(rule: str, text: str, item: dict, g: Glossary) -> str:
+    translit = (item.get("translit") or "").strip()
+    native = (item.get("native") or "").strip()
+    if rule == "keep":
+        return text
+    if rule == "both":
+        return f"{text} ({translit})" if translit else text
+    if rule == "translate":
+        term = g.terms.get(text) or g.terms.get(text.lower())
+        return (term or {}).get("target") or native or translit or text
+    return translit or text   # transliterate
+
+
+def renders(llm, ents: BookEntities, spec: LanguageSpec, g: Glossary, cache_dir: Path, linear_id: str,
+            *, tag: str) -> dict[str, str]:
+    items = [*ents.entities, {"text": ents.title, "type": "book_title"}]
+    if ents.author:
+        items.append({"text": ents.author, "type": "person"})
+
+    def compute():
+        prompt = ('Return JSON {"items": {"<text>": {"translit": str, "native": str}}}.\n\nINPUT:\n'
+                  + json.dumps([i["text"] for i in items], ensure_ascii=False))
+        return llm.gemini_json(prompt, RENDER_SYSTEM.format(name=spec.name, script=spec.script), 0.2, tag=tag)
+
+    resp = _cached(Path(cache_dir) / f"{linear_id}.{spec.key}.renders.json", compute)
+    got = resp.get("items") or {}
+    out = {}
+    for i in items:
+        text = i["text"]
+        override = g.overrides.get(text)
+        out[text] = override["render"] if override else _apply(g.rules.get(i["type"], "keep"), text, got.get(text) or {}, g)
+    return out
+
+
+def latin_words(values) -> set[str]:
+    return {w.lower() for v in values for w in LATIN.findall(v)}
