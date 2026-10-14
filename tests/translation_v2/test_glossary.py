@@ -1,4 +1,5 @@
 import threading
+import time
 
 from source.services.translation.languages import get
 from source.services.translation_v2 import glossary
@@ -17,7 +18,8 @@ def test_ensure_drafts_only_missing_and_saves(tmp_path):
     glossary.save(g, tmp_path)
     g2 = glossary.ensure(llm, get("tamil"), ["mindfulness", "Ego"], tmp_path, tag="glossary|b|tamil")
     assert g2.terms["mindfulness"]["source"] == "human"
-    assert g2.terms["Ego"]["target"] == "அகங்காரம்" or g2.terms.get("ego")
+    assert g2.terms["Ego"]["target"] == "அகங்காரம்" and g2.terms["Ego"]["source"] == "auto"
+    assert "ego" not in g2.terms
     assert "Ego" in llm.calls[0][2] and "mindfulness" not in llm.calls[0][2].split("INPUT:")[1]
     assert glossary.load("tamil", tmp_path).terms.keys() == g2.terms.keys()
 
@@ -37,8 +39,14 @@ def test_slice_for_matches_word_bounded_case_insensitive(tmp_path):
 
 
 def test_parallel_ensure_same_language_keeps_both(tmp_path):
+    def slow(concept, target):
+        def respond(p, s):
+            time.sleep(0.2)   # hold the window between load and save open so the threads overlap
+            return {"terms": {concept: target}}
+        return respond
+
     def run(concept, target):
-        llm = FakeLLM({"glossary": lambda p, s: {"terms": {concept: target}}})
+        llm = FakeLLM({"glossary": slow(concept, target)})
         glossary.ensure(llm, get("tamil"), [concept], tmp_path, tag="glossary|x|tamil")
 
     ts = [threading.Thread(target=run, args=("ego", "அகங்காரம்")),
