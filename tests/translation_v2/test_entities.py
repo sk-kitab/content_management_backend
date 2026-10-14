@@ -43,3 +43,41 @@ def test_renders_fall_back_to_source_when_llm_omits(tmp_path):
     llm = FakeLLM({"renders": lambda p, s: {"items": {}}})
     r = entities.renders(llm, ents, get("tamil"), glossary.Glossary("tamil"), tmp_path, "B2", tag="renders|B2|tamil")
     assert r == {"T": "T", "Zed": "Zed"}
+
+
+def test_extract_recalls_llm_when_english_text_changes(tmp_path):
+    llm = FakeLLM({"entities": lambda p, s: EXTRACT})
+    entities.extract(llm, "B4", "Good to Go", "Christie Aschwanden", TEXT, tmp_path, tag="entities|B4|*")
+    entities.extract(llm, "B4", "Good to Go", "Christie Aschwanden", TEXT, tmp_path, tag="entities|B4|*")
+    assert len(llm.calls) == 1
+    entities.extract(llm, "B4", "Good to Go", "Christie Aschwanden", TEXT + " Gatorade again.", tmp_path,
+                     tag="entities|B4|*")
+    assert len(llm.calls) == 2
+
+
+def test_renders_recall_llm_when_entity_added(tmp_path):
+    base = entities.BookEntities("T", None, [{"text": "Gatorade", "type": "brand"}], [])
+    grown = entities.BookEntities("T", None, [{"text": "Gatorade", "type": "brand"},
+                                              {"text": "Boston", "type": "place"}], [])
+    llm = FakeLLM({"renders": lambda p, s: {"items": {
+        "T": {"translit": "டி", "native": ""}, "Gatorade": {"translit": "கேடோரேட்", "native": ""},
+        "Boston": {"translit": "பாஸ்டன்", "native": ""}}}})
+    entities.renders(llm, base, get("tamil"), glossary.Glossary("tamil"), tmp_path, "B5", tag="renders|B5|tamil")
+    r = entities.renders(llm, grown, get("tamil"), glossary.Glossary("tamil"), tmp_path, "B5",
+                         tag="renders|B5|tamil")
+    assert len(llm.calls) == 2
+    assert r["Boston"] == "பாஸ்டன்"
+
+
+def test_extract_ignores_malformed_llm_entries(tmp_path):
+    bad = {"entities": ["Gatorade", {"text": 5, "type": "brand"}], "concepts": "x"}
+    llm = FakeLLM({"entities": lambda p, s: bad})
+    a = entities.extract(llm, "B6", "T", None, TEXT, tmp_path, tag="entities|B6|*")
+    assert a.entities == [] and a.concepts == []
+
+
+def test_renders_fall_back_when_items_malformed(tmp_path):
+    ents = entities.BookEntities("T", None, [{"text": "Zed", "type": "person"}], [])
+    llm = FakeLLM({"renders": lambda p, s: {"items": ["bad"]}})
+    r = entities.renders(llm, ents, get("tamil"), glossary.Glossary("tamil"), tmp_path, "B7", tag="renders|B7|tamil")
+    assert r == {"T": "T", "Zed": "Zed"}

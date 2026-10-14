@@ -1,4 +1,5 @@
 """Book entities (names, brands, titles, terms) and how each is written in a target language."""
+import hashlib
 import json
 import re
 from dataclasses import asdict, dataclass
@@ -32,14 +33,19 @@ class BookEntities:
         return [e["text"] for e in self.entities] + ([self.title] if self.title else [])
 
 
-def _cached(path: Path, compute):
+def _digest(obj) -> str:
+    return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _cached(path: Path, key: str, compute):
     if path.exists():
         d = json.loads(path.read_text(encoding="utf-8"))
-        if d.get("engine_version") == ENGINE_VERSION:
+        if d.get("engine_version") == ENGINE_VERSION and d.get("key") == key:
             return d["value"]
     value = compute()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"engine_version": ENGINE_VERSION, "value": value}, ensure_ascii=False), encoding="utf-8")
+    path.write_text(json.dumps({"engine_version": ENGINE_VERSION, "key": key, "value": value}, ensure_ascii=False),
+                    encoding="utf-8")
     return value
 
 
@@ -48,16 +54,24 @@ def extract(llm, linear_id: str, title: str, author: str | None, english_text: s
     def compute():
         prompt = ('Return JSON {"entities": [{"text", "type"}], "concepts": [str]}.\n\nINPUT:\n' + english_text)
         resp = llm.gemini_json(prompt, EXTRACT_SYSTEM, 0.1, tag=tag)
+        if not isinstance(resp, dict):
+            resp = {}
+        raw_ents = resp.get("entities")
+        raw_concepts = resp.get("concepts")
         seen, ents = set(), []
-        for e in resp.get("entities") or []:
-            t, ty = (e.get("text") or "").strip(), e.get("type")
+        for e in raw_ents if isinstance(raw_ents, list) else []:
+            if not isinstance(e, dict) or not isinstance(e.get("text"), str):
+                continue
+            t, ty = e["text"].strip(), e.get("type")
             if t and ty in TYPES and t not in seen and t in english_text:
                 seen.add(t)
                 ents.append({"text": t, "type": ty})
-        concepts = [c.strip() for c in resp.get("concepts") or [] if isinstance(c, str) and c.strip()]
+        concepts = [c.strip() for c in raw_concepts if isinstance(c, str) and c.strip()] \
+            if isinstance(raw_concepts, list) else []
         return asdict(BookEntities(title, author, ents, concepts))
 
-    return BookEntities(**_cached(Path(cache_dir) / f"{linear_id}.json", compute))
+    key = _digest([title, author, english_text])
+    return BookEntities(**_cached(Path(cache_dir) / f"{linear_id}.json", key, compute))
 
 
 def _apply(rule: str, text: str, item: dict, g: Glossary) -> str:
@@ -84,13 +98,19 @@ def renders(llm, ents: BookEntities, spec: LanguageSpec, g: Glossary, cache_dir:
                   + json.dumps([i["text"] for i in items], ensure_ascii=False))
         return llm.gemini_json(prompt, RENDER_SYSTEM.format(name=spec.name, script=spec.script), 0.2, tag=tag)
 
-    resp = _cached(Path(cache_dir) / f"{linear_id}.{spec.key}.renders.json", compute)
-    got = resp.get("items") or {}
+    key = _digest(sorted([i["text"], i["type"]] for i in items))
+    resp = _cached(Path(cache_dir) / f"{linear_id}.{spec.key}.renders.json", key, compute)
+    got = resp.get("items") if isinstance(resp, dict) else None
+    if not isinstance(got, dict):
+        got = {}
     out = {}
     for i in items:
         text = i["text"]
         override = g.overrides.get(text)
-        out[text] = override["render"] if override else _apply(g.rules.get(i["type"], "keep"), text, got.get(text) or {}, g)
+        item = got.get(text)
+        if not isinstance(item, dict):
+            item = {}
+        out[text] = override["render"] if override else _apply(g.rules.get(i["type"], "keep"), text, item, g)
     return out
 
 
