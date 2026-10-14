@@ -1,0 +1,87 @@
+# backend/routers/translations.py — translation v2: trigger jobs and read results
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from source.database import SessionLocal, get_session
+from source.models import PipelineJob, TranslationParagraph
+from source.schemas import JobStatus, TranslateRequest, TranslationOut, TranslationParagraphOut
+from source.services.translation_v2 import engine, store
+from source.services.translation_v2.config import CMS_JOB_MAX_USD, DEFAULT_LANGUAGES
+
+router = APIRouter(prefix="/api/translations", tags=["translations"])
+
+
+async def _run_translate_job(job_id: int, linear_id: str, lang: str, force: bool) -> None:
+    async with SessionLocal() as s:
+        await s.execute(update(PipelineJob).where(PipelineJob.id == job_id)
+                        .values(status="running", started_at=datetime.now(timezone.utc)))
+        await s.commit()
+    status, error = "done", None
+    try:
+        r = await engine.run(SessionLocal, engine.build_deps(CMS_JOB_MAX_USD), linear_id, lang, force=force)
+        if r.status == "failed":
+            status, error = "failed", "; ".join(r.reasons)
+    except Exception as e:  # budget / quota / missing English
+        status, error = "failed", str(e)
+    async with SessionLocal() as s:
+        await s.execute(update(PipelineJob).where(PipelineJob.id == job_id)
+                        .values(status=status, error=error, completed_at=datetime.now(timezone.utc)))
+        await s.commit()
+
+
+async def _paragraph_rows(s: AsyncSession, translation_id: int):
+    return list((await s.execute(select(TranslationParagraph)
+                                 .where(TranslationParagraph.translation_id == translation_id)
+                                 .order_by(TranslationParagraph.id))).scalars())
+
+
+async def _in_flight(s: AsyncSession, linear_id: str) -> set[str]:
+    """Languages with a translate job already pending or running for this book."""
+    rows = await s.execute(select(PipelineJob.language).where(
+        PipelineJob.linear_id == linear_id, PipelineJob.job_type == "translate",
+        PipelineJob.status.in_(("pending", "running"))))
+    return set(rows.scalars())
+
+
+@router.post("/{linear_id}/translate", response_model=list[JobStatus], status_code=202)
+async def translate(linear_id: str, body: TranslateRequest, background_tasks: BackgroundTasks,
+                    session: AsyncSession = Depends(get_session)):
+    if await store.load_english(session, linear_id) is None:
+        raise HTTPException(404, f"English summary {linear_id} not found")
+    requested = list(dict.fromkeys(body.languages or DEFAULT_LANGUAGES))
+    busy = await _in_flight(session, linear_id)
+    skipped = [lang for lang in requested if lang in busy]
+    todo = [lang for lang in requested if lang not in busy]
+    if not todo:
+        raise HTTPException(409, f"Translation already in progress for: {', '.join(skipped)}")
+    jobs = []
+    for lang in todo:
+        job = PipelineJob(linear_id=linear_id, language=lang, job_type="translate", status="pending")
+        session.add(job)
+        jobs.append(job)
+    await session.commit()
+    for job in jobs:
+        await session.refresh(job)
+        background_tasks.add_task(_run_translate_job, job.id, linear_id, job.language, body.force)
+    return [JobStatus.model_validate(j) for j in jobs]
+
+
+@router.get("/{linear_id}", response_model=list[TranslationOut])
+async def list_translations(linear_id: str, session: AsyncSession = Depends(get_session)):
+    await store.refresh_stale(session, linear_id)
+    return [TranslationOut.model_validate(t) for t in await store.latest_all(session, linear_id)]
+
+
+@router.get("/{linear_id}/{lang}/paragraphs", response_model=list[TranslationParagraphOut])
+async def paragraphs(linear_id: str, lang: str, flagged: bool = False, session: AsyncSession = Depends(get_session)):
+    t = await store.latest(session, linear_id, lang)
+    if t is None:
+        raise HTTPException(404, f"No translation for {linear_id}/{lang}")
+    rows = await _paragraph_rows(session, t.id)
+    if flagged:
+        rows = [r for r in rows if any(i.get("severity") in ("major", "critical") for i in r.issues or [])
+                or (r.drift is not None and r.drift < 0.75)]
+    return [TranslationParagraphOut.model_validate(r) for r in rows]

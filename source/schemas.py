@@ -201,3 +201,42 @@ class JourneyKanbanBoard(BaseModel):
     source: JourneyKanbanColumn
     creation: JourneyKanbanColumn
     push_to_linear: JourneyKanbanColumn
+
+
+class TranslateRequest(BaseModel):
+    languages: list[str] | None = None
+    force: bool = False
+
+    @field_validator("languages")
+    @classmethod
+    def _known_languages(cls, v):
+        if v is None:
+            return v
+        from source.services.translation.languages import LANGUAGES
+        unknown = sorted(set(v) - set(LANGUAGES) - {"english"}) + sorted({"english"} & set(v))
+        if unknown:
+            raise ValueError(f"unknown target languages: {unknown}")
+        return v
+
+
+class TranslationOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    language: str
+    version: int
+    status: str
+    reasons: list[str] | None
+    scores: dict | None
+    cost_usd: float | None
+    engine_version: str
+    created_at: datetime
+
+
+class TranslationParagraphOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    para_id: str
+    kind: str
+    source_text: str
+    final_text: str
+    drift: float | None
+    issues: list | None
+    refined: bool
