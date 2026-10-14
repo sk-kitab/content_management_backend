@@ -12,6 +12,7 @@ class FakeLLM:
         self.responders = responders or {}
         self.meter = meter or CostMeter()
         self.calls: list[tuple[str, str, str]] = []   # (kind, tag, prompt)
+        self.models: dict[str, str] = {}               # tag -> Gemini model of its last call
 
     def _respond(self, kind, prompt, system, tag):
         self.meter.check()
@@ -23,11 +24,13 @@ class FakeLLM:
                 return out
         raise AssertionError(f"no responder for tag {tag!r}")
 
-    def gemini(self, prompt, system, temperature, *, tag):
+    def gemini(self, prompt, system, temperature, *, tag, model="gemini-2.5-pro"):
+        self.models[tag] = model
         out = self._respond("text", prompt, system, tag)
         return out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
 
-    def gemini_json(self, prompt, system, temperature, *, tag):
+    def gemini_json(self, prompt, system, temperature, *, tag, model="gemini-2.5-pro"):
+        self.models[tag] = model
         out = self._respond("json", prompt, system, tag)
         return json.loads(out) if isinstance(out, str) else out
 

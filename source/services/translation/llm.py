@@ -11,12 +11,15 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 GEMINI_MODEL = "gemini-2.5-pro"
+GEMINI_FLASH_MODEL = "gemini-2.5-flash"
 CLAUDE_JUDGE_MODEL = "claude-opus-5-5"
 LONG_PROMPT_TOKENS = 200_000
 
 # USD per 1M tokens. Gemini 2.5 Pro bills prompts over 200k tokens at the long-context rate.
 PRICES = {
     GEMINI_MODEL: {"in": 1.25, "out": 10.0, "in_long": 2.50, "out_long": 15.0},
+    # Flash has one rate at every prompt length (list price, paid tier; verify against the account's billing).
+    GEMINI_FLASH_MODEL: {"in": 0.30, "out": 2.50, "in_long": 0.30, "out_long": 2.50},
     CLAUDE_JUDGE_MODEL: {"in": 4.0, "out": 20.0, "in_long": 4.0, "out_long": 20.0},
 }
 JSON_RETRY_SUFFIX = "\n\nReturn valid JSON only."
@@ -113,7 +116,7 @@ class LLM:
     # ── Gemini ────────────────────────────────────────────────────────────────
 
     def gemini(self, prompt: str, system: str, temperature: float, *, tag: str,
-               _json: bool = False) -> str:
+               model: str = GEMINI_MODEL, _json: bool = False) -> str:
         from google.genai import types
         keys = _gemini_keys()
         if not keys:
@@ -126,7 +129,7 @@ class LLM:
                 start = time.monotonic()
                 try:
                     r = client.models.generate_content(
-                        model=GEMINI_MODEL, contents=prompt,
+                        model=model, contents=prompt,
                         config=types.GenerateContentConfig(
                             system_instruction=system, temperature=temperature,
                             max_output_tokens=65_000,
@@ -136,7 +139,7 @@ class LLM:
                 else:
                     u = r.usage_metadata
                     out_tokens = (u.candidates_token_count or 0) + (getattr(u, "thoughts_token_count", 0) or 0)
-                    self.meter.add(tag, GEMINI_MODEL, u.prompt_token_count or 0, out_tokens,
+                    self.meter.add(tag, model, u.prompt_token_count or 0, out_tokens,
                                    time.monotonic() - start)
                     finish = _finish_name(r)
                     if finish == "MAX_TOKENS":
@@ -148,12 +151,13 @@ class LLM:
                     self._sleep(5 * 2 ** attempt)
         raise LLMError(f"Gemini failed on every key: {last}")
 
-    def gemini_json(self, prompt: str, system: str, temperature: float, *, tag: str) -> Any:
-        text = self.gemini(prompt, system, temperature, tag=tag, _json=True)
+    def gemini_json(self, prompt: str, system: str, temperature: float, *, tag: str,
+                    model: str = GEMINI_MODEL) -> Any:
+        text = self.gemini(prompt, system, temperature, tag=tag, model=model, _json=True)
         try:
             return json.loads(text)
         except json.JSONDecodeError:
-            text = self.gemini(prompt + JSON_RETRY_SUFFIX, system, temperature, tag=tag, _json=True)
+            text = self.gemini(prompt + JSON_RETRY_SUFFIX, system, temperature, tag=tag, model=model, _json=True)
             try:
                 return json.loads(text)
             except json.JSONDecodeError as e:

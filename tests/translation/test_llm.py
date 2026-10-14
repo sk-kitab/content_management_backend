@@ -111,6 +111,24 @@ def test_gemini_json_retries_once_on_bad_json(monkeypatch):
     assert "Return valid JSON only." in calls[1][1]
 
 
+def test_gemini_json_model_override_is_called_and_metered_at_its_price(monkeypatch):
+    monkeypatch.setenv("GOOGLE_GENAI_API_KEY", "k1")
+    models = []
+
+    def factory(api_key):
+        def generate_content(model, contents, config):
+            models.append(model)
+            return _GenaiResp('{"a": 1}', pin=100_000, pout=0, thoughts=0)
+        return SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+
+    llm = LLM(CostMeter(), judge_model="gemini-2.5-pro", gemini_factory=factory, sleep=lambda s: None)
+    assert llm.gemini_json("p", "s", 0.0, tag="A:x", model="gemini-2.5-flash") == {"a": 1}
+    assert llm.gemini_json("p", "s", 0.0, tag="A:y") == {"a": 1}
+    assert models == ["gemini-2.5-flash", "gemini-2.5-pro"]
+    assert llm.meter.by_tag["A:x"]["usd"] == pytest.approx(0.03)
+    assert llm.meter.by_tag["A:y"]["usd"] == pytest.approx(0.125)
+
+
 def test_gemini_checks_budget_before_calling(monkeypatch):
     monkeypatch.setenv("GOOGLE_GENAI_API_KEY", "k1")
     factory, calls = _factory(["ok"])
