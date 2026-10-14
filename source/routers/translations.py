@@ -10,7 +10,7 @@ from source.database import SessionLocal, get_session
 from source.models import PipelineJob, TranslationParagraph
 from source.schemas import JobStatus, TranslateRequest, TranslationOut, TranslationParagraphOut
 from source.services.translation_v2 import engine, store
-from source.services.translation_v2.config import CMS_JOB_MAX_USD, DEFAULT_LANGUAGES
+from source.services.translation_v2.config import CMS_JOB_MAX_USD, DEFAULT_LANGUAGES, DRIFT_MIN
 
 router = APIRouter(prefix="/api/translations", tags=["translations"])
 
@@ -104,5 +104,5 @@ async def paragraphs(linear_id: str, lang: str, flagged: bool = False, session: 
     rows = await _paragraph_rows(session, t.id)
     if flagged:
         rows = [r for r in rows if any(i.get("severity") in ("major", "critical") for i in r.issues or [])
-                or (r.drift is not None and r.drift < 0.75)]
+                or (r.drift is not None and r.drift < DRIFT_MIN)]
     return [TranslationParagraphOut.model_validate(r) for r in rows]
