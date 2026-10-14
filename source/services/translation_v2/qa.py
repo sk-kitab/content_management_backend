@@ -73,20 +73,24 @@ def _chapters(ids: list[str]) -> list[list[str]]:
     return list(by.values())
 
 
-def back_translate(llm, spec: LanguageSpec, texts: dict[str, str], *, tag: str) -> dict[str, str]:
-    """One Gemini Flash call; retried once if it fails or misses ids. Ids still missing are left out."""
+def _back_once(llm, spec: LanguageSpec, texts: dict[str, str], tag: str) -> dict[str, str]:
+    """One Gemini Flash call; returns the usable back-translations it gave (none on LLMError)."""
     prompt = "INPUT:\n" + json.dumps({"paragraphs": texts}, ensure_ascii=False)
-    got: dict = {}
-    for _ in range(2):
-        try:
-            resp = llm.gemini_json(prompt, BACKTRANSLATE_SYSTEM.format(name=spec.name), 0.0, tag=tag,
-                                   model=BACKTRANSLATE_MODEL)
-        except LLMError:
-            continue
-        got = resp.get("paragraphs") if isinstance(resp, dict) else None
-        got = {i: t.strip() for i, t in (got or {}).items() if i in texts and isinstance(t, str) and t.strip()}
-        if set(got) == set(texts):
-            break
+    try:
+        resp = llm.gemini_json(prompt, BACKTRANSLATE_SYSTEM.format(name=spec.name), 0.0, tag=tag,
+                               model=BACKTRANSLATE_MODEL)
+    except LLMError:
+        return {}
+    got = resp.get("paragraphs") if isinstance(resp, dict) else None
+    return {i: t.strip() for i, t in (got or {}).items() if i in texts and isinstance(t, str) and t.strip()}
+
+
+def back_translate(llm, spec: LanguageSpec, texts: dict[str, str], *, tag: str) -> dict[str, str]:
+    """Back-translations of `texts`; a second call asks only for the ids the first missed. Still missing: left out."""
+    got = _back_once(llm, spec, texts, tag)
+    missing = {i: t for i, t in texts.items() if i not in got}
+    if missing:
+        got.update(_back_once(llm, spec, missing, tag))
     return got
 
 
@@ -163,6 +167,7 @@ def gate(lang: str, checks: list[CheckResult], glossary_pct: float, mqm: float, 
     if mqm < mqm_min(lang):
         reasons.append(f"mqm<{mqm_min(lang):g}:{mqm:g}")
     reasons += [f"drift<{DRIFT_MIN:g}:{pid}" for pid, d in drift.items() if d is not None and d < DRIFT_MIN]
+    reasons += [f"drift_unmeasured:{pid}" for pid, d in drift.items() if d is None]
     reasons += [f"unjudged:{ck}" for ck in unjudged]
     reasons += extra_reasons
     return ("ready" if not reasons else "needs_review"), reasons

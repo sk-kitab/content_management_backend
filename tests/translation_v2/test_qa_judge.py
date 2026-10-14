@@ -34,6 +34,14 @@ def test_drift_retries_once_then_leaves_missing_ids_unmeasured():
     assert set(out) == {"c1.p1", "c2.p0"} and len(llm.calls) == 3
 
 
+def test_back_translate_retry_asks_only_for_missing_ids_and_merges():
+    answers = [{"paragraphs": {"c1.p1": "one"}}, {"paragraphs": {"c1.p2": "two"}}]
+    llm = FakeLLM({"backtranslate": lambda p, s: answers.pop(0)})
+    texts = {"c1.p1": PAIRS["c1.p1"][1], "c1.p2": PAIRS["c1.p2"][1]}
+    assert qa.back_translate(llm, get("tamil"), texts, tag="backtranslate|b|tamil") == {"c1.p1": "one", "c1.p2": "two"}
+    assert json.loads(llm.calls[1][2].split("INPUT:\n", 1)[1])["paragraphs"] == {"c1.p2": PAIRS["c1.p2"][1]}
+
+
 def test_drift_llm_error_retries_then_unmeasured():
     def boom(p, s):
         raise LLMError("x")
@@ -90,7 +98,7 @@ def test_gate_boundaries_and_reasons():
                               {"c1.p1": 0.74, "c1.p2": None}, ["c3"], ["para:c2.p1:numbers"])
     assert status == "needs_review"
     assert reasons == ["check:leftover_english", "glossary<95:94.9", "critical:1", "mqm<90:89.9",
-                       "drift<0.75:c1.p1", "unjudged:c3", "para:c2.p1:numbers"]
+                       "drift<0.75:c1.p1", "drift_unmeasured:c1.p2", "unjudged:c3", "para:c2.p1:numbers"]
 
 
 def test_gate_odia_stricter():

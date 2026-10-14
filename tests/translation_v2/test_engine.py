@@ -303,8 +303,73 @@ def test_unmeasured_drift_of_changed_paragraph_is_none_not_the_base_value(make, 
     chapters["1"]["content"] = "Sleep is the only recovery tool.\n\n---"
     deps2 = make()
     deps2.llm.responders["backtranslate"] = lambda p, s: {"paragraphs": {}}
-    by = {r["para_id"]: r for r in run(deps2, chapters, prev=prev).paragraphs}
+    out = run(deps2, chapters, prev=prev)
+    by = {r["para_id"]: r for r in out.paragraphs}
     assert prev["c1.p1"]["drift"] is not None
+    assert out.status == "needs_review" and "drift_unmeasured:c1.p1" in out.reasons
     assert by["c1.p1"]["drift"] is None and by["c1.p1"]["back_translation"] is None
     assert by["c0.p1"]["drift"] == prev["c0.p1"]["drift"]                     # unchanged: carried
     assert len(calls(deps2, "backtranslate")) == 2                            # one retry, then unmeasured
+
+
+def test_backtranslation_outage_gates_needs_review(make, chapters):
+    from source.services.translation.llm import LLMError
+
+    def boom(p, s):
+        raise LLMError("503")
+
+    deps = make()
+    deps.llm.responders["backtranslate"] = boom
+    out = run(deps, chapters)
+    unmeasured = sorted(r.split(":", 1)[1] for r in out.reasons if r.startswith("drift_unmeasured:"))
+    assert out.status == "needs_review"
+    assert unmeasured == sorted(r["para_id"] for r in out.paragraphs if r["final_text"])
+
+
+def test_partial_rerun_remeasures_carried_paragraph_without_drift(make, chapters):
+    deps = make()
+    first = run(deps, chapters)
+    prev = {k: dict(v, drift=None if k == "c0.p1" else v["drift"]) for k, v in
+            ((r["para_id"], r) for r in first.paragraphs)}
+    chapters["1"]["content"] = "Sleep is the only recovery tool.\n\n---"
+    deps2 = make()
+    out = run(deps2, chapters, prev=prev)
+    sent = sorted(pid for c in calls(deps2, "backtranslate") for pid in payload(c[2])["paragraphs"])
+    assert sent == ["c0.p1", "c1.p1"]
+    assert {r["para_id"]: r for r in out.paragraphs}["c0.p1"]["drift"] == 1.0
+    assert out.status == "ready", out.reasons
+
+
+def test_run_records_translation_error_as_failed_without_neon(make, chapters, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from source.services.translation_v2 import store
+
+    saved = []
+
+    class Session:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *exc):
+            return False
+
+    async def load_english(s, lid):
+        return SimpleNamespace(title="Good to Go", author="C A", summary_chapters=chapters)
+
+    async def latest(s, lid, lang, statuses=None):
+        return None
+
+    async def save_failed(s, **kw):
+        saved.append(kw)
+        return SimpleNamespace(version=1)
+
+    monkeypatch.setattr(store, "load_english", load_english)
+    monkeypatch.setattr(store, "latest", latest)
+    monkeypatch.setattr(store, "save_failed", save_failed)
+    deps = make()
+    deps.llm.responders["translate"] = lambda p, s: {"paragraphs": {}}
+    r = asyncio.run(engine.run(Session, deps, "B1", "tamil"))
+    assert r.status == "failed" and r.version == 1 and "Gemini translation failed" in r.reasons[0]
+    assert [x["reason"] for x in saved] == r.reasons and saved[0]["cost_usd"] > 0

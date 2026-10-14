@@ -190,10 +190,12 @@ def _translate(job: _Job, terms: _Terms) -> tuple[dict[str, str], dict[str, str]
 
 
 def _review(job: _Job, terms: _Terms, final: dict[str, str]) -> _Review:
-    """QA on the working set: checks, drift, and the judge (also for carried paragraphs never judged)."""
+    """QA on the working set: checks, drift and the judge, also for carried paragraphs never measured or judged."""
     fails = {p.para_id: qa.para_failures(p.text, final[p.para_id], terms.expected[p.para_id], terms.allowed)
              for p in job.trans}
-    drift = _drift(job, final, "drift", sorted(job.work_ids))
+    unmeasured = {p.para_id for p in job.trans
+                  if p.para_id not in job.work_ids and job.prev[p.para_id].get("drift") is None}
+    drift = _drift(job, final, "drift", sorted(job.work_ids | unmeasured))
     issues = {pid: job.prev[pid].get("issues") for pid in final if pid not in job.work_ids}
     review = _Review(fails, drift, issues)
     carry = {p.para_id for p in job.trans if p.para_id not in job.work_ids and issues[p.para_id] is None}
