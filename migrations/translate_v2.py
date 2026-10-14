@@ -70,12 +70,12 @@ async def select_stale(s, langs: list[str], *, write: bool) -> list[tuple[str, s
             await store.refresh_stale(s, lid)
         en = await store.load_english(s, lid)
         has_en = en is not None and bool(en.summary_chapters)
-        h = segment.book_hash(segment.segment(en.summary_chapters)) if has_en else None
+        h = segment.english_hash(en.summary_chapters) if has_en else None
         chars = _chars(en.summary_chapters) if has_en else 0
         for t in await store.latest_all(s, lid):
             if t.language not in langs:
                 continue
-            drifted = h is not None and t.status in ("ready", "needs_review") and t.source_hash != h
+            drifted = h is not None and t.status in store.DONE and t.source_hash != h
             if t.status == "stale" or drifted:
                 triples.append((lid, t.language, chars))
     return triples
@@ -131,6 +131,22 @@ async def _distributions(pairs) -> str:
             f"glossary% p10/p50/p90: {_pct(gl, .1)}/{_pct(gl, .5)}/{_pct(gl, .9)}")
 
 
+async def _record_unstarted(pairs: set[tuple[str, str]], force: bool) -> set[tuple[str, str]]:
+    """Save a "budget" failed row for each pair the stopped run never started, except pairs whose latest
+    translation is still current (a failed row is ranked newest by store.latest, so it would shadow it).
+    Returns those kept pairs."""
+    kept = set()
+    async with SessionLocal() as s:
+        for lid, lang in sorted(pairs):
+            en = await store.load_english(s, lid)
+            h = segment.english_hash(en.summary_chapters) if en and en.summary_chapters else ""
+            if not force and store.is_current(await store.latest(s, lid, lang), h):
+                kept.add((lid, lang))
+                continue
+            await store.save_failed(s, linear_id=lid, lang=lang, source_hash=h, reason="budget", cost_usd=0.0)
+    return kept
+
+
 async def main(argv) -> int:
     a = parse_args(argv)
     async with SessionLocal() as s:
@@ -173,18 +189,7 @@ async def main(argv) -> int:
 
     results = list(await asyncio.gather(*(one(lid, lang) for lid, lang in pairs)))
     if not_started:
-        kept = set()
-        async with SessionLocal() as s:
-            for lid, lang in sorted(not_started):
-                en = await store.load_english(s, lid)
-                h = segment.book_hash(segment.segment(en.summary_chapters)) if en and en.summary_chapters else ""
-                # A failed row is ranked newest by store.latest, so it would shadow a good translation.
-                if not a.force:
-                    latest = await store.latest(s, lid, lang)
-                    if latest and latest.status in ("ready", "needs_review") and latest.source_hash == h:
-                        kept.add((lid, lang))
-                        continue
-                await store.save_failed(s, linear_id=lid, lang=lang, source_hash=h, reason="budget", cost_usd=0.0)
+        kept = await _record_unstarted(not_started, a.force)
         for r in results:
             if (r.linear_id, r.lang) in kept:
                 r.skipped = True
