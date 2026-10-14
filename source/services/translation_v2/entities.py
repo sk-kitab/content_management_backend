@@ -1,7 +1,9 @@
 """Book entities (names, brands, titles, terms) and how each is written in a target language."""
 import hashlib
 import json
+import os
 import re
+import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -37,16 +39,33 @@ def _digest(obj) -> str:
     return hashlib.sha256(json.dumps(obj, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+_LOCKS: dict[str, threading.Lock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_for(path: Path) -> threading.Lock:
+    key = str(Path(path).resolve())
+    with _LOCKS_GUARD:
+        return _LOCKS.setdefault(key, threading.Lock())
+
+
 def _cached(path: Path, key: str, compute):
-    if path.exists():
-        d = json.loads(path.read_text(encoding="utf-8"))
-        if d.get("engine_version") == ENGINE_VERSION and d.get("key") == key:
-            return d["value"]
-    value = compute()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"engine_version": ENGINE_VERSION, "key": key, "value": value}, ensure_ascii=False),
-                    encoding="utf-8")
-    return value
+    """Read-compute-write under a per-file lock so parallel languages of one book share one LLM call."""
+    with _lock_for(path):
+        if path.exists():
+            try:
+                d = json.loads(path.read_text(encoding="utf-8"))
+                if d.get("engine_version") == ENGINE_VERSION and d.get("key") == key:
+                    return d["value"]
+            except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
+                pass    # truncated or foreign file: treat as a miss
+        value = compute()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps({"engine_version": ENGINE_VERSION, "key": key, "value": value},
+                                  ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+        return value
 
 
 def extract(llm, linear_id: str, title: str, author: str | None, english_text: str, cache_dir: Path,

@@ -1,8 +1,9 @@
 # backend/routers/translations.py — translation v2: trigger jobs and read results
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
-from sqlalchemy import select, text, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from source.database import SessionLocal, get_session
@@ -13,7 +14,9 @@ from source.services.translation_v2.config import CMS_JOB_MAX_USD, DEFAULT_LANGU
 
 router = APIRouter(prefix="/api/translations", tags=["translations"])
 
-IN_FLIGHT_TTL = timedelta(hours=2)  # older pending/running rows are treated as stuck
+RUNNING_TTL = timedelta(hours=2)   # a running job older than this (from start) is treated as stuck
+PENDING_TTL = timedelta(hours=6)   # a pending job never picked up within this is treated as lost
+JOB_CONCURRENCY = 4                # languages of one trigger translated at once
 
 
 async def _run_translate_job(job_id: int, linear_id: str, lang: str, force: bool) -> None:
@@ -34,6 +37,17 @@ async def _run_translate_job(job_id: int, linear_id: str, lang: str, force: bool
         await s.commit()
 
 
+async def _run_translate_jobs(jobs: list[tuple[int, str]], linear_id: str, force: bool) -> None:
+    """One background task per trigger: run its languages concurrently, at most JOB_CONCURRENCY at a time."""
+    sem = asyncio.Semaphore(JOB_CONCURRENCY)
+
+    async def one(job_id: int, lang: str) -> None:
+        async with sem:
+            await _run_translate_job(job_id, linear_id, lang, force)
+
+    await asyncio.gather(*(one(job_id, lang) for job_id, lang in jobs))
+
+
 async def _paragraph_rows(s: AsyncSession, translation_id: int):
     return list((await s.execute(select(TranslationParagraph)
                                  .where(TranslationParagraph.translation_id == translation_id)
@@ -41,11 +55,13 @@ async def _paragraph_rows(s: AsyncSession, translation_id: int):
 
 
 async def _in_flight(s: AsyncSession, linear_id: str) -> set[str]:
-    """Languages with a translate job already pending or running for this book."""
+    """Languages with a translate job already pending or running for this book (stuck rows ignored)."""
+    now = datetime.now(timezone.utc)
     rows = await s.execute(select(PipelineJob.language).where(
         PipelineJob.linear_id == linear_id, PipelineJob.job_type == "translate",
-        PipelineJob.status.in_(("pending", "running")),
-        PipelineJob.created_at > datetime.now(timezone.utc) - IN_FLIGHT_TTL))
+        or_(and_(PipelineJob.status == "running",
+                 func.coalesce(PipelineJob.started_at, PipelineJob.created_at) > now - RUNNING_TTL),
+            and_(PipelineJob.status == "pending", PipelineJob.created_at > now - PENDING_TTL))))
     return set(rows.scalars())
 
 
@@ -70,7 +86,7 @@ async def translate(linear_id: str, body: TranslateRequest, background_tasks: Ba
     await session.commit()
     for job in jobs:
         await session.refresh(job)
-        background_tasks.add_task(_run_translate_job, job.id, linear_id, job.language, body.force)
+    background_tasks.add_task(_run_translate_jobs, [(j.id, j.language) for j in jobs], linear_id, body.force)
     return [JobStatus.model_validate(j) for j in jobs]
 
 

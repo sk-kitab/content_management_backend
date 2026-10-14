@@ -13,6 +13,12 @@ def test_parse_args_requires_one_selector():
         cli.parse_args(["--books", "3", "--only", "SUM-1"])
 
 
+def test_parse_args_rejects_hindi():
+    import pytest
+    with pytest.raises(SystemExit):
+        cli.parse_args(["--langs", "tamil,hindi", "--books", "3"])
+
+
 def test_estimate():
     e = cli.estimate([("A", 10_000), ("B", 30_000)], ["tamil", "odia"])
     assert e["pairs"] == 4

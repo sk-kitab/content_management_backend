@@ -81,3 +81,34 @@ def test_renders_fall_back_when_items_malformed(tmp_path):
     llm = FakeLLM({"renders": lambda p, s: {"items": ["bad"]}})
     r = entities.renders(llm, ents, get("tamil"), glossary.Glossary("tamil"), tmp_path, "B7", tag="renders|B7|tamil")
     assert r == {"T": "T", "Zed": "Zed"}
+
+
+def test_parallel_extract_same_book_calls_llm_once(tmp_path):
+    import threading
+    import time
+
+    def slow(p, s):
+        time.sleep(0.2)
+        return EXTRACT
+
+    llm = FakeLLM({"entities": slow})
+    results = []
+
+    def go():
+        results.append(entities.extract(llm, "B8", "Good to Go", "Christie Aschwanden", TEXT, tmp_path,
+                                         tag="entities|B8|*"))
+
+    ts = [threading.Thread(target=go) for _ in range(2)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert len(llm.calls) == 1 and results[0] == results[1]
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_truncated_entity_cache_is_a_miss(tmp_path):
+    (tmp_path / "B9.json").write_text("{trunc", encoding="utf-8")
+    llm = FakeLLM({"entities": lambda p, s: EXTRACT})
+    a = entities.extract(llm, "B9", "Good to Go", "Christie Aschwanden", TEXT, tmp_path, tag="entities|B9|*")
+    assert a.concepts == ["recovery", "overtraining"] and len(llm.calls) == 1

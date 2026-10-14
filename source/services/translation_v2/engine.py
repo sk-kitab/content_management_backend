@@ -11,7 +11,7 @@ from typing import Any, Callable
 from dotenv import load_dotenv
 
 from source.services.translation.languages import get as get_spec
-from source.services.translation.llm import BudgetExceeded, CostMeter, LLM
+from source.services.translation.llm import CLAUDE_JUDGE_MODEL, BudgetExceeded, CostMeter, LLM
 from source.services.translation_v2 import entities, glossary, mask, postedit, qa, refine, segment, store
 from source.services.translation_v2.config import (BACKEND, DRIFT_MIN, ENGINE_VERSION, ENTITY_DIR, GLOSSARY_DIR,
                                                    SARVAM_CODES, WORK_DIR)
@@ -90,7 +90,7 @@ def _problems(fails: list[str], issues: list[dict], d: float | None) -> list[str
 
 
 def translate_book(deps: Deps, *, linear_id: str, title: str, author: str | None, chapters, lang: str,
-                   prev: dict[str, dict] | None, cache: WorkCache) -> BookOutput:
+                   prev: dict[str, dict] | None, cache: WorkCache, prev_scores: dict | None = None) -> BookOutput:
     spec = get_spec(lang)
     code = SARVAM_CODES[lang]
     t = lambda step, extra=None: f"{step}|{linear_id}|{lang}" + (f"|{extra}" if extra else "")  # noqa: E731
@@ -107,8 +107,14 @@ def translate_book(deps: Deps, *, linear_id: str, title: str, author: str | None
                             tag=f"entities|{linear_id}|*")
     g = glossary.ensure(deps.llm, spec, ents.concepts, deps.glossary_dir, tag=t("glossary"))
     rend = entities.renders(deps.llm, ents, spec, g, deps.entity_dir, linear_id, tag=t("renders"))
-    allowed = entities.latin_words(rend.values())
     gslice = glossary.slice_for(g, english_text)
+    if prev and prev_scores:
+        # partial re-run: keep the base version's renders/terms so unchanged paragraphs stay consistent
+        if isinstance(prev_scores.get("renders"), dict):
+            rend = {**rend, **prev_scores["renders"]}
+        if isinstance(prev_scores.get("glossary_slice"), dict):
+            gslice = {**gslice, **{k: v for k, v in prev_scores["glossary_slice"].items() if k in gslice}}
+    allowed = entities.latin_words(rend.values())
     mask_texts = ents.mask_texts()
 
     # Sarvam draft (masked), re-sending unmasked when a token is lost
@@ -233,7 +239,8 @@ def translate_book(deps: Deps, *, linear_id: str, title: str, author: str | None
     scores = {"mqm": mqm, **counts, "glossary_pct": gpct,
               "drift_min": min((d for d in drift_all.values() if d is not None), default=None),
               "length_ratio": round(sum(len(final.get(pid, "")) for pid in ids) / max(en_len, 1), 3),
-              "checks": qa.v1.to_json(checks), "unjudged": unjudged, "refined": sorted(refined)}
+              "checks": qa.v1.to_json(checks), "unjudged": unjudged, "refined": sorted(refined),
+              "judge_model": deps.llm.judge_model, "renders": rend, "glossary_slice": gslice}
     return BookOutput(status, reasons, scores, rows_out, segment.assemble(paras, final, spec),
                       rend.get(title, title), rend.get(author, author) if author else None, segment.book_hash(paras))
 
@@ -251,9 +258,14 @@ class TranslationResult:
 
 def build_deps(max_usd: float = float("inf")) -> Deps:
     load_dotenv(BACKEND / ".env")   # LLM/Sarvam read keys from os.environ
+    if not os.getenv("ANTHROPIC_API_KEY"):
+        # spec: the judge must be a different model family from the Gemini post-editor; never fall back silently
+        raise RuntimeError("ANTHROPIC_API_KEY is not set: translation v2 requires the Claude judge "
+                           f"({CLAUDE_JUDGE_MODEL}); refusing to fall back to a Gemini judge")
     meter = CostMeter(max_usd=max_usd)
-    return Deps(llm=LLM(meter), sarvam=SarvamClient(meter), embedder=GeminiEmbedder(), meter=meter,
-                glossary_dir=GLOSSARY_DIR, entity_dir=ENTITY_DIR, work_dir=WORK_DIR)
+    return Deps(llm=LLM(meter, judge_model=CLAUDE_JUDGE_MODEL), sarvam=SarvamClient(meter),
+                embedder=GeminiEmbedder(), meter=meter, glossary_dir=GLOSSARY_DIR, entity_dir=ENTITY_DIR,
+                work_dir=WORK_DIR)
 
 
 async def run(session_factory, deps: Deps, linear_id: str, lang: str, *, force: bool = False) -> TranslationResult:
@@ -273,7 +285,8 @@ async def run(session_factory, deps: Deps, linear_id: str, lang: str, *, force: 
     before = pair_cost(deps.meter, linear_id, lang)
     try:
         out = await asyncio.to_thread(translate_book, deps, linear_id=linear_id, title=en.title, author=en.author,
-                                      chapters=en.summary_chapters, lang=lang, prev=prev, cache=cache)
+                                      chapters=en.summary_chapters, lang=lang, prev=prev, cache=cache,
+                                      prev_scores=base.scores if base else None)
     except (BudgetExceeded, SarvamQuotaError) as e:
         async with session_factory() as s:
             await store.save_failed(s, linear_id=linear_id, lang=lang, source_hash=h,
@@ -287,8 +300,14 @@ async def run(session_factory, deps: Deps, linear_id: str, lang: str, *, force: 
         return TranslationResult(linear_id, lang, "failed", [f"error: {e}"], t.version)
 
     cost = pair_cost(deps.meter, linear_id, lang) - before
-    async with session_factory() as s:
-        en = await store.load_english(s, linear_id)
-        t = await store.save_version(s, english=en, lang=lang, out=out, cost_usd=cost)
+    try:
+        async with session_factory() as s:
+            en = await store.load_english(s, linear_id)
+            t = await store.save_version(s, english=en, lang=lang, out=out, cost_usd=cost)
+    except Exception as e:   # e.g. refusing to overwrite a curated summaries row; nothing was written
+        async with session_factory() as s:
+            t = await store.save_failed(s, linear_id=linear_id, lang=lang, source_hash=h,
+                                        reason=f"error: {e}", cost_usd=cost)
+        return TranslationResult(linear_id, lang, "failed", [f"error: {e}"], t.version, cost)
     cache.clear()
     return TranslationResult(linear_id, lang, out.status, out.reasons, t.version, cost)

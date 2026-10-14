@@ -208,3 +208,63 @@ def test_unjudged_carries_forward_and_is_rejudged(make, chapters):
     out = run(deps2, chapters, prev=prev)
     assert post2.inputs("ta-IN") == [] and seen == [["c0.p1"]]
     assert out.scores["unjudged"] == []
+
+
+def test_build_deps_requires_anthropic_key(monkeypatch):
+    monkeypatch.setattr(engine, "load_dotenv", lambda *a, **k: None)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY"):
+        engine.build_deps()
+
+
+def test_scores_record_judge_model_renders_and_glossary(make, chapters):
+    deps, _ = make()
+    out = run(deps, chapters)
+    assert out.scores["judge_model"] == "fake-judge"
+    assert out.scores["renders"]["Gatorade"] == "Gatorade"
+    assert out.scores["glossary_slice"] == {"recovery": "மீட்பு"}
+
+
+def test_partial_rerun_keeps_base_renders_for_existing_entities(make, chapters):
+    def ents(p, s):
+        text = p.split("INPUT:\n", 1)[1]
+        return {"entities": [{"text": n, "type": "person"} for n in ("Aschwanden", "Noakes") if n in text],
+                "concepts": ["recovery"]}
+
+    def renders_v(names):
+        return lambda p, s: {"items": {n: {"translit": r, "native": ""} for n, r in names.items()}}
+
+    chapters["0"]["content"] = "Recovery takes 3 days, not 1.\n\nGatorade is mostly sugar, says Aschwanden."
+    deps, _ = make()
+    deps.llm.responders["entities"] = ents
+    deps.llm.responders["renders"] = renders_v({"Aschwanden": "ஆஷ்வாண்டன்"})
+    first = run(deps, chapters)
+    assert first.scores["renders"]["Aschwanden"] == "ஆஷ்வாண்டன்"
+    prev = {r["para_id"]: r for r in first.paragraphs}
+    assert "ஆஷ்வாண்டன்" in prev["c0.p2"]["final_text"]
+
+    chapters["1"]["content"] = "Sleep is the only recovery tool, says Noakes.\n\n---"
+    deps2, _ = make()
+    deps2.llm.responders["entities"] = ents
+    deps2.llm.responders["renders"] = renders_v({"Aschwanden": "அஷ்வண்டன்", "Noakes": "நோக்ஸ்"})
+    second = engine.translate_book(
+        deps2, linear_id="B1", title="Good to Go", author="C A", chapters=chapters, lang="tamil", prev=prev,
+        cache=engine.WorkCache(None), prev_scores=first.scores)
+    assert [c for c in deps2.llm.calls if c[1].startswith("renders")]          # renders were re-asked
+    by = {r["para_id"]: r for r in second.paragraphs}
+    assert by["c0.p2"]["final_text"] == prev["c0.p2"]["final_text"]
+    assert second.scores["renders"]["Aschwanden"] == "ஆஷ்வாண்டன்"            # base render wins
+    assert "நோக்ஸ்" in by["c1.p1"]["final_text"]                              # new entity gets new render
+    assert not [r for r in second.reasons if ":entity:" in r], second.reasons
+
+
+def test_partial_rerun_keeps_base_glossary_target(make, chapters):
+    deps, _ = make()
+    first = run(deps, chapters)
+    prev = {r["para_id"]: r for r in first.paragraphs}
+    chapters["1"]["content"] = "Sleep is the only recovery tool.\n\n---"
+    deps2, _ = make()
+    scores = {**first.scores, "glossary_slice": {"recovery": "மீட்டெடுப்பு", "gone": "x"}}
+    out = engine.translate_book(deps2, linear_id="B1", title="Good to Go", author="C A", chapters=chapters,
+                                lang="tamil", prev=prev, cache=engine.WorkCache(None), prev_scores=scores)
+    assert out.scores["glossary_slice"] == {"recovery": "மீட்டெடுப்பு"}

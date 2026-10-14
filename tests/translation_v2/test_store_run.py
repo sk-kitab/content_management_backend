@@ -83,3 +83,22 @@ async def test_save_version_is_atomic(make, book):
         assert await store.latest(s, book, "tamil") is None
         assert (await s.execute(select(Summary).where(Summary.linear_id == book,
                                                       Summary.language == "tamil"))).scalar_one_or_none() is None
+
+
+async def test_run_refuses_to_overwrite_non_v2_summaries_row(make, book):
+    async with SessionLocal() as s:
+        s.add(Summary(linear_id=book, language="tamil", title="curated", author="x", status="draft",
+                      final_summary="hand checked", summary_chapters={"0": {"title": "t", "content": "c"}}))
+        await s.commit()
+    deps, _ = make()
+    r = await engine.run(SessionLocal, deps, book, "tamil")
+    assert r.status == "failed" and "refusing to overwrite" in r.reasons[0]
+    async with SessionLocal() as s:
+        row = (await s.execute(select(Summary).where(Summary.linear_id == book,
+                                                     Summary.language == "tamil"))).scalar_one()
+        versions = (await s.execute(select(Translation).where(Translation.linear_id == book,
+                                                              Translation.language == "tamil"))).scalars().all()
+        n_paras = (await s.execute(select(TranslationParagraph).where(TranslationParagraph.translation_id.in_(
+            [v.id for v in versions])))).scalars().all()
+    assert row.status == "draft" and row.title == "curated" and row.final_summary == "hand checked"
+    assert [v.status for v in versions] == ["failed"] and n_paras == []

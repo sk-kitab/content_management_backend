@@ -47,6 +47,12 @@ async def _next_version(s: AsyncSession, linear_id: str, lang: str) -> int:
 
 async def save_version(s: AsyncSession, *, english: Summary, lang: str, out, cost_usd: float) -> Translation:
     """One transaction: translations row + all paragraphs + upsert of the summaries row for this language."""
+    row = (await s.execute(select(Summary).where(Summary.linear_id == english.linear_id,
+                                                 Summary.language == lang))).scalar_one_or_none()
+    if row is not None and row.status != "translated":
+        # curated / v1 rows (e.g. the hand-checked Hindi set) are never overwritten by v2
+        raise ValueError(f"refusing to overwrite non-v2 summaries row {english.linear_id}/{lang} "
+                         f"(status={row.status!r})")
     now = datetime.now(timezone.utc)
     t = Translation(linear_id=english.linear_id, language=lang,
                     version=await _next_version(s, english.linear_id, lang), status=out.status,
@@ -55,8 +61,6 @@ async def save_version(s: AsyncSession, *, english: Summary, lang: str, out, cos
     s.add(t)
     await s.flush()
     s.add_all(TranslationParagraph(translation_id=t.id, **{f: p[f] for f in PARA_FIELDS}) for p in out.paragraphs)
-    row = (await s.execute(select(Summary).where(Summary.linear_id == english.linear_id,
-                                                 Summary.language == lang))).scalar_one_or_none()
     if row is None:
         row = Summary(linear_id=english.linear_id, language=lang)
         s.add(row)

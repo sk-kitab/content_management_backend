@@ -16,6 +16,12 @@ pytestmark = pytest.mark.asyncio
 TEST_IDS = ("TEST-TV2-ROUTER", "TEST-TV2-INFLIGHT")
 
 
+class _Ran(list):
+    batches: list
+
+
+
+
 @pytest.fixture(autouse=True)
 async def _cleanup_jobs():
     yield
@@ -46,11 +52,19 @@ def fake_store(monkeypatch):
     monkeypatch.setattr(translations.store, "load_english", load_english)
     monkeypatch.setattr(translations, "_paragraph_rows", para_rows)
     monkeypatch.setattr(translations, "_in_flight", in_flight)
-    ran = []
+    ran = _Ran()
 
     async def fake_job(job_id, lid, lang, force):
         ran.append((lid, lang, force))
     monkeypatch.setattr(translations, "_run_translate_job", fake_job)
+    batches = []
+    real_batch = translations._run_translate_jobs
+
+    async def batch(jobs, lid, force):
+        batches.append([lang for _, lang in jobs])
+        await real_batch(jobs, lid, force)
+    monkeypatch.setattr(translations, "_run_translate_jobs", batch)
+    ran.batches = batches
     return ran
 
 
@@ -77,12 +91,35 @@ async def test_trigger_creates_one_job_per_language(fake_store):
     jobs = r.json()
     assert [j["language"] for j in jobs] == ["tamil", "odia"] and all(j["job_type"] == "translate" for j in jobs)
     assert fake_store == [("TEST-TV2-ROUTER", "tamil", False), ("TEST-TV2-ROUTER", "odia", False)]
+    assert fake_store.batches == [["tamil", "odia"]]           # one background task per trigger
 
 
 async def test_trigger_unknown_language_422(fake_store):
     async with await _client() as c:
         r = await c.post("/api/translations/SUM-X/translate", json={"languages": ["klingon"]})
     assert r.status_code == 422
+
+
+async def test_trigger_hindi_422(fake_store):
+    async with await _client() as c:
+        r = await c.post("/api/translations/SUM-X/translate", json={"languages": ["hindi"]})
+    assert r.status_code == 422 and fake_store == []
+
+
+async def test_jobs_run_concurrently_with_limit(monkeypatch):
+    import asyncio
+    active, peak, done = [0], [0], []
+
+    async def fake_job(job_id, lid, lang, force):
+        active[0] += 1
+        peak[0] = max(peak[0], active[0])
+        await asyncio.sleep(0.05)
+        active[0] -= 1
+        done.append(lang)
+    monkeypatch.setattr(translations, "_run_translate_job", fake_job)
+    langs = ["marathi", "gujarati", "bengali", "odia", "tamil", "telugu"]
+    await translations._run_translate_jobs(list(enumerate(langs)), "X", False)
+    assert sorted(done) == sorted(langs) and peak[0] == translations.JOB_CONCURRENCY
 
 
 async def test_trigger_missing_english_404(fake_store):
@@ -116,7 +153,17 @@ async def test_in_flight_ignores_stale_rows():
         s.add(PipelineJob(linear_id="TEST-TV2-INFLIGHT", language="tamil", job_type="translate",
                           status="pending", created_at=now))
         s.add(PipelineJob(linear_id="TEST-TV2-INFLIGHT", language="odia", job_type="translate",
-                          status="pending", created_at=now - timedelta(hours=3)))
+                          status="pending", created_at=now - timedelta(hours=3)))       # pending 3h: still counts
+        s.add(PipelineJob(linear_id="TEST-TV2-INFLIGHT", language="bengali", job_type="translate",
+                          status="pending", created_at=now - timedelta(hours=7)))       # pending 7h: lost
+        s.add(PipelineJob(linear_id="TEST-TV2-INFLIGHT", language="telugu", job_type="translate",
+                          status="running", created_at=now - timedelta(hours=5),
+                          started_at=now - timedelta(minutes=10)))                     # queued long, started fresh
+        s.add(PipelineJob(linear_id="TEST-TV2-INFLIGHT", language="kannada", job_type="translate",
+                          status="running", created_at=now - timedelta(hours=5),
+                          started_at=now - timedelta(hours=3)))                        # running 3h: stuck
+        s.add(PipelineJob(linear_id="TEST-TV2-INFLIGHT", language="malayalam", job_type="translate",
+                          status="running", created_at=now - timedelta(hours=3)))       # no started_at, old
         await s.commit()
     async with SessionLocal() as s:
-        assert await translations._in_flight(s, "TEST-TV2-INFLIGHT") == {"tamil"}
+        assert await translations._in_flight(s, "TEST-TV2-INFLIGHT") == {"tamil", "odia", "telugu"}

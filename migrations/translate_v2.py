@@ -42,7 +42,7 @@ def parse_args(argv):
     ap.add_argument("--force", action="store_true")
     a = ap.parse_args(argv)
     a.langs = list(DEFAULT_LANGUAGES) if a.langs == "all" else [x.strip() for x in a.langs.split(",") if x.strip()]
-    unknown = set(a.langs) - set(DEFAULT_LANGUAGES) - {"hindi"}
+    unknown = set(a.langs) - set(DEFAULT_LANGUAGES)
     if unknown:
         ap.error(f"unknown languages: {sorted(unknown)}")
     return a

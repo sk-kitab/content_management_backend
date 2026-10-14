@@ -91,3 +91,31 @@ def test_four_empty_translations_raise_and_are_not_metered():
         client(post, meter).translate(["Hi."], "ta-IN", tag="t")
     assert len(post.payloads) == 4
     assert "t" not in meter.by_tag
+
+
+def test_transport_error_is_retried_then_succeeds():
+    import httpx
+    inner = FakeSarvamPost()
+    calls = []
+
+    def post(payload):
+        calls.append(payload)
+        if len(calls) == 1:
+            raise httpx.ConnectError("connection refused")
+        return inner(payload)
+
+    assert client(post).translate(["Hi."], "ta-IN", tag="t") == ["சொல்."]
+    assert len(calls) == 2
+
+
+def test_transport_errors_give_up_after_four_attempts():
+    import httpx
+    calls = []
+
+    def post(payload):
+        calls.append(payload)
+        raise httpx.ReadTimeout("timed out")
+
+    with pytest.raises(sarvam.SarvamError, match="ReadTimeout"):
+        client(post).translate(["Hi."], "ta-IN", tag="t")
+    assert len(calls) == 4

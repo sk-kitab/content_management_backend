@@ -95,8 +95,14 @@ class SarvamClient:
         for attempt in range(4):
             self.meter.check()
             start = time.monotonic()
-            with self._sem:
-                status, body = self._post(payload)
+            try:
+                with self._sem:
+                    status, body = self._post(payload)
+            except httpx.TransportError as e:            # connect/read timeouts, resets: retry like a 5xx
+                last = f"transport {type(e).__name__}: {e}"
+                if attempt < 3:
+                    self._sleep(2 * 2 ** attempt)
+                continue
             if status == 200:
                 out = (body or {}).get("translated_text") or ""
                 if text.strip() and not out.strip():     # empty answer for non-empty source: retry, never meter

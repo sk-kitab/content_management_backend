@@ -212,10 +212,10 @@ class TranslateRequest(BaseModel):
     def _known_languages(cls, v):
         if v is None:
             return v
-        from source.services.translation.languages import LANGUAGES
-        unknown = sorted(set(v) - set(LANGUAGES) - {"english"}) + sorted({"english"} & set(v))
+        from source.services.translation_v2.config import DEFAULT_LANGUAGES
+        unknown = sorted(set(v) - set(DEFAULT_LANGUAGES))
         if unknown:
-            raise ValueError(f"unknown target languages: {unknown}")
+            raise ValueError(f"unsupported target languages: {unknown} (allowed: {list(DEFAULT_LANGUAGES)})")
         return v
 
 
