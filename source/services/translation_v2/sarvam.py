@@ -16,6 +16,7 @@ _PER_M = SARVAM_USD_PER_10K_CHARS * 100
 PRICES[SARVAM_MODEL] = {"in": _PER_M, "out": 0.0, "in_long": _PER_M, "out_long": 0.0}
 
 DELIM = "\n⟦¶⟧\n"
+ATTEMPTS = 4
 SENTENCE = re.compile(r"(?<=[.!?।])\s+")
 
 
@@ -88,11 +89,15 @@ class SarvamClient:
             body = {}
         return r.status_code, body
 
+    def _backoff(self, attempt: int) -> None:
+        if attempt < ATTEMPTS - 1:
+            self._sleep(2 * 2 ** attempt)
+
     def _call(self, text: str, source: str, target: str, tag: str) -> str:
         payload = {"input": text, "source_language_code": source, "target_language_code": target,
                    "model": SARVAM_MODEL, "mode": "formal", "numerals_format": "international"}
         last = ""
-        for attempt in range(4):
+        for attempt in range(ATTEMPTS):
             self.meter.check()
             start = time.monotonic()
             try:
@@ -100,15 +105,13 @@ class SarvamClient:
                     status, body = self._post(payload)
             except httpx.TransportError as e:            # connect/read timeouts, resets: retry like a 5xx
                 last = f"transport {type(e).__name__}: {e}"
-                if attempt < 3:
-                    self._sleep(2 * 2 ** attempt)
+                self._backoff(attempt)
                 continue
             if status == 200:
                 out = (body or {}).get("translated_text") or ""
                 if text.strip() and not out.strip():     # empty answer for non-empty source: retry, never meter
                     last = "200 empty translation"
-                    if attempt < 3:
-                        self._sleep(2 * 2 ** attempt)
+                    self._backoff(attempt)
                     continue
                 self.meter.add(tag, SARVAM_MODEL, len(text), 0, time.monotonic() - start)
                 return out
@@ -117,13 +120,12 @@ class SarvamClient:
             if status == 403 or code == "insufficient_quota_error":
                 raise SarvamQuotaError(f"Sarvam quota/auth error: {last}")
             if status == 429 or status >= 500:
-                if attempt < 3:
-                    self._sleep(2 * 2 ** attempt)
+                self._backoff(attempt)
                 continue
             raise SarvamError(f"Sarvam rejected request: {last}")
         if last == "200 empty translation":
-            raise SarvamError("Sarvam returned empty translation after 4 attempts")
-        raise SarvamError(f"Sarvam failed after 4 attempts: {last}")
+            raise SarvamError(f"Sarvam returned empty translation after {ATTEMPTS} attempts")
+        raise SarvamError(f"Sarvam failed after {ATTEMPTS} attempts: {last}")
 
     def translate(self, texts: list[str], target: str, source: str = "en-IN", *, tag: str) -> list[str]:
         out: list[str] = [""] * len(texts)
