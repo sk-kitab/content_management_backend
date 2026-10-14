@@ -103,6 +103,11 @@ def book_hash(paras: list[Paragraph]) -> str:
     return hashlib.sha256("\n".join(f"{p.para_id}:{p.source_hash}" for p in paras).encode()).hexdigest()
 
 
+def english_hash(raw_chapters) -> str:
+    """book_hash of English summary_chapters: what a translation's source_hash is compared with."""
+    return book_hash(segment(raw_chapters))
+
+
 def _label_text(p: Paragraph, spec: LanguageSpec | None) -> str:
     if spec is None or not p.label:
         return p.label_src

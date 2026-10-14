@@ -8,9 +8,15 @@ from source.models import Summary, Translation, TranslationParagraph
 from source.services.translation_v2 import segment
 from source.services.translation_v2.config import ENGINE_VERSION
 
-SUCCESS = ("ready", "needs_review", "stale")
+DONE = ("ready", "needs_review")          # a usable translation
+SUCCESS = DONE + ("stale",)
 PARA_FIELDS = ("para_id", "kind", "source_hash", "source_text", "sarvam_text", "postedit_text", "final_text",
                "back_translation", "drift", "issues", "refined")
+
+
+def is_current(t: Translation | None, english_hash: str) -> bool:
+    """t is a usable translation of the English as it is now."""
+    return t is not None and t.status in DONE and t.source_hash == english_hash
 
 
 async def load_english(s: AsyncSession, linear_id: str) -> Summary | None:
@@ -92,10 +98,10 @@ async def refresh_stale(s: AsyncSession, linear_id: str) -> list[str]:
     en = await load_english(s, linear_id)
     if en is None or not en.summary_chapters:
         return []
-    h = segment.book_hash(segment.segment(en.summary_chapters))
+    h = segment.english_hash(en.summary_chapters)
     marked = []
     for t in await latest_all(s, linear_id):
-        if t.status in ("ready", "needs_review") and t.source_hash != h:
+        if t.status in DONE and t.source_hash != h:
             t.status = "stale"
             marked.append(t.language)
     if marked:
