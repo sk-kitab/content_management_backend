@@ -75,3 +75,19 @@ def test_cost_is_metered_by_chars():
     row = meter.by_tag["sarvam|b|tamil"]
     assert row["input_tokens"] == 1000
     assert row["usd"] == pytest.approx(1000 / 10_000 * sarvam.SARVAM_USD_PER_10K_CHARS)
+
+
+def test_empty_translation_is_retried_then_succeeds():
+    meter = CostMeter()
+    post = FakeSarvamPost(script=[(200, {"translated_text": ""})])
+    assert client(post, meter).translate(["Hi."], "ta-IN", tag="t") == ["சொல்."]
+    assert len(post.payloads) == 2
+
+
+def test_four_empty_translations_raise_and_are_not_metered():
+    meter = CostMeter()
+    post = FakeSarvamPost(script=[(200, {"translated_text": "   "})] * 4)
+    with pytest.raises(sarvam.SarvamError, match="empty translation"):
+        client(post, meter).translate(["Hi."], "ta-IN", tag="t")
+    assert len(post.payloads) == 4
+    assert "t" not in meter.by_tag

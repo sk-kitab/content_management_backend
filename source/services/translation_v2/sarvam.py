@@ -98,8 +98,14 @@ class SarvamClient:
             with self._sem:
                 status, body = self._post(payload)
             if status == 200:
+                out = (body or {}).get("translated_text") or ""
+                if text.strip() and not out.strip():     # empty answer for non-empty source: retry, never meter
+                    last = "200 empty translation"
+                    if attempt < 3:
+                        self._sleep(2 * 2 ** attempt)
+                    continue
                 self.meter.add(tag, SARVAM_MODEL, len(text), 0, time.monotonic() - start)
-                return body.get("translated_text", "")
+                return out
             code = ((body or {}).get("error") or {}).get("code", "")
             last = f"{status} {code}"
             if status == 403 or code == "insufficient_quota_error":
@@ -109,6 +115,8 @@ class SarvamClient:
                     self._sleep(2 * 2 ** attempt)
                 continue
             raise SarvamError(f"Sarvam rejected request: {last}")
+        if last == "200 empty translation":
+            raise SarvamError("Sarvam returned empty translation after 4 attempts")
         raise SarvamError(f"Sarvam failed after 4 attempts: {last}")
 
     def translate(self, texts: list[str], target: str, source: str = "en-IN", *, tag: str) -> list[str]:
