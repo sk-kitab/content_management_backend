@@ -111,19 +111,37 @@ def _patch_main(monkeypatch, books, run_fn, saved):
 
 
 def test_main_budget_stop_persists_unstarted_pairs(monkeypatch):
-    ran, saved = [], []
+    ran, saved, summarized = [], [], []
 
     async def fake_run(session_factory, deps, lid, lang, *, force=False):
         ran.append(lid)
         raise BudgetExceeded("cap hit")
 
+    h = segment.book_hash(segment.segment(CHAPTERS))
+
+    async def fake_latest(s, lid, lang):
+        # B already has a good translation for the current English; C has none.
+        if lid == "B":
+            return SimpleNamespace(status="ready", source_hash=h)
+        return None
+
+    def record_summary(results):
+        summarized.extend(results)
+        return ""
+
     _patch_main(monkeypatch, [("A", 100), ("B", 100), ("C", 100)], fake_run, saved)
+    monkeypatch.setattr(store, "latest", fake_latest)
+    monkeypatch.setattr(cli, "summarize", record_summary)
     code = asyncio.run(cli.main(["--langs", "tamil", "--books", "3", "--concurrency", "1"]))
     assert code == 1
-    assert len(ran) == 1
-    expected = {"A", "B", "C"} - set(ran)
-    assert {x["linear_id"] for x in saved} == expected
-    assert all(x["reason"] == "budget" and x["cost_usd"] == 0.0 and x["lang"] == "tamil" for x in saved)
+    assert ran == ["A"]
+    # B is kept (no shadowing failed row) and reported as skipped; C gets the budget row.
+    assert [x["linear_id"] for x in saved] == ["C"]
+    assert saved[0]["reason"] == "budget" and saved[0]["cost_usd"] == 0.0 and saved[0]["lang"] == "tamil"
+    by_id = {r.linear_id: r for r in summarized}
+    assert by_id["B"].skipped is True
+    assert by_id["C"].skipped is False and by_id["C"].reasons == ["budget"]
+    assert by_id["A"].reasons == ["budget"]
 
 
 @pytest.mark.parametrize("status,code", [("failed", 1), ("ready", 0)])

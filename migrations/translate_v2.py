@@ -173,13 +173,22 @@ async def main(argv) -> int:
 
     results = list(await asyncio.gather(*(one(lid, lang) for lid, lang in pairs)))
     if not_started:
+        kept = set()
         async with SessionLocal() as s:
             for lid, lang in sorted(not_started):
                 en = await store.load_english(s, lid)
                 h = segment.book_hash(segment.segment(en.summary_chapters)) if en and en.summary_chapters else ""
+                # A failed row is ranked newest by store.latest, so it would shadow a good translation.
+                if not a.force:
+                    latest = await store.latest(s, lid, lang)
+                    if latest and latest.status in ("ready", "needs_review") and latest.source_hash == h:
+                        kept.add((lid, lang))
+                        continue
                 await store.save_failed(s, linear_id=lid, lang=lang, source_hash=h, reason="budget", cost_usd=0.0)
         for r in results:
-            if (r.linear_id, r.lang) in not_started:
+            if (r.linear_id, r.lang) in kept:
+                r.skipped = True
+            elif (r.linear_id, r.lang) in not_started:
                 r.reasons = ["budget"]
     print(summarize(results))
     print(await _distributions(pairs))
