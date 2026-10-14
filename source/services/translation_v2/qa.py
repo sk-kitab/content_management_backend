@@ -6,9 +6,9 @@ from collections import Counter
 
 from source.services.translation import checks as v1
 from source.services.translation.checks import CheckResult
-from source.services.translation.languages import LanguageSpec
+from source.services.translation.languages import LanguageSpec, get as get_spec
 from source.services.translation.llm import LLMError
-from source.services.translation_v2.config import DRIFT_MIN, GLOSSARY_MIN, SARVAM_CODES, mqm_min
+from source.services.translation_v2.config import BACKTRANSLATE_MODEL, DRIFT_MIN, GLOSSARY_MIN, mqm_min
 from source.services.translation_v2.embed import cosine
 
 DIGITS = re.compile(r"\d+")
@@ -60,14 +60,49 @@ def glossary_adherence(pairs: list[tuple[str, str]], gslice: dict[str, str]) -> 
 
 # ── Drift ────────────────────────────────────────────────────────────────────
 
-def drift(sarvam, embedder, lang: str, pairs: dict[str, tuple[str, str]], *, tag: str) -> dict[str, dict]:
-    if not pairs:
+BACKTRANSLATE_SYSTEM = """You translate {name} paragraphs back into English for a meaning check.
+Translate each paragraph literally and completely: keep every claim, example and name; add nothing.
+Return JSON {{"paragraphs": {{"<id>": "<English text>"}}}} with every id you received."""
+
+
+def _chapters(ids: list[str]) -> list[list[str]]:
+    """Group paragraph ids ("c3.p1") by chapter, keeping order."""
+    by: dict[str, list[str]] = {}
+    for pid in ids:
+        by.setdefault(pid.split(".", 1)[0], []).append(pid)
+    return list(by.values())
+
+
+def back_translate(llm, spec: LanguageSpec, texts: dict[str, str], *, tag: str) -> dict[str, str]:
+    """One Gemini Flash call; retried once if it fails or misses ids. Ids still missing are left out."""
+    prompt = "INPUT:\n" + json.dumps({"paragraphs": texts}, ensure_ascii=False)
+    got: dict = {}
+    for _ in range(2):
+        try:
+            resp = llm.gemini_json(prompt, BACKTRANSLATE_SYSTEM.format(name=spec.name), 0.0, tag=tag,
+                                   model=BACKTRANSLATE_MODEL)
+        except LLMError:
+            continue
+        got = resp.get("paragraphs") if isinstance(resp, dict) else None
+        got = {i: t.strip() for i, t in (got or {}).items() if i in texts and isinstance(t, str) and t.strip()}
+        if set(got) == set(texts):
+            break
+    return got
+
+
+def drift(llm, embedder, lang: str, pairs: dict[str, tuple[str, str]], *, tag: str) -> dict[str, dict]:
+    """pairs: para_id -> (English, translation). Back-translates per chapter, then compares embeddings.
+    A paragraph the back-translation misses has no entry (drift unmeasured)."""
+    spec = get_spec(lang)
+    backs: dict[str, str] = {}
+    for ids in _chapters(list(pairs)):
+        backs.update(back_translate(llm, spec, {i: pairs[i][1] for i in ids}, tag=tag))
+    ids = [i for i in pairs if i in backs]
+    if not ids:
         return {}
-    ids = list(pairs)
-    backs = sarvam.translate([pairs[i][1] for i in ids], "en-IN", SARVAM_CODES[lang], tag=tag)
-    vecs = embedder.embed([pairs[i][0] for i in ids] + backs)
+    vecs = embedder.embed([pairs[i][0] for i in ids] + [backs[i] for i in ids])
     n = len(ids)
-    return {pid: {"back_translation": backs[k], "drift": round(cosine(vecs[k], vecs[n + k]), 4)}
+    return {pid: {"back_translation": backs[pid], "drift": round(cosine(vecs[k], vecs[n + k]), 4)}
             for k, pid in enumerate(ids)}
 
 

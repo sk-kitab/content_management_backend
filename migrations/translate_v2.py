@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-Translation v2 bulk runner: English summaries in Neon → 8 Indian languages via Sarvam + Gemini post-edit,
-gated by checks + Opus MQM judge. Spec: docs/superpowers/specs/2026-10-14-translation-v2-sarvam-design.md
+Translation v2 bulk runner: English summaries in Neon → 8 Indian languages via Gemini 2.5 Pro,
+gated by checks, Gemini Flash back-translation drift and an Opus MQM judge.
+Spec: docs/superpowers/specs/2026-10-14-translation-v2-sarvam-design.md
 
 Usage (from backend/):
     python -m migrations.translate_v2 --langs all --books 10 --dry-run
@@ -24,9 +25,7 @@ from source.database import SessionLocal  # noqa: E402
 from source.models import Summary, Translation  # noqa: E402
 from source.services.translation.llm import BudgetExceeded  # noqa: E402
 from source.services.translation_v2 import engine, segment, store  # noqa: E402
-from source.services.translation_v2.config import (  # noqa: E402
-    DEFAULT_LANGUAGES, EST_LLM_USD_PER_PAIR, SARVAM_USD_PER_10K_CHARS)
-from source.services.translation_v2.sarvam import SarvamQuotaError  # noqa: E402
+from source.services.translation_v2.config import DEFAULT_LANGUAGES, EST_LLM_USD_PER_PAIR  # noqa: E402
 
 
 def parse_args(argv):
@@ -82,18 +81,17 @@ async def select_stale(s, langs: list[str], *, write: bool) -> list[tuple[str, s
 
 
 def estimate(books: list[tuple[str, int]], langs: list[str], pairs: list[tuple[str, str]] | None = None) -> dict:
+    """Cost estimate: EST_LLM_USD_PER_PAIR (Gemini translate + refine, Flash back-translation, Opus judge) per pair.
+    chars is the translatable English the run would send, for information."""
     if pairs is None:
-        chars = sum(c for _, c in books)
+        chars = sum(c for _, c in books) * len(langs)
         n_pairs = len(books) * len(langs)
-        sarvam = chars * len(langs) * 2 * 1.1 / 10_000 * SARVAM_USD_PER_10K_CHARS   # forward + back, +10% retries
     else:
         by_lid = dict(books)
-        chars = sum(by_lid[lid] for lid, _ in pairs)   # each explicit pair costed once, for its own language
+        chars = sum(by_lid[lid] for lid, _ in pairs)   # each explicit pair counted once, for its own language
         n_pairs = len(pairs)
-        sarvam = chars * 2 * 1.1 / 10_000 * SARVAM_USD_PER_10K_CHARS
-    llm = n_pairs * EST_LLM_USD_PER_PAIR
-    return {"books": len(books), "pairs": n_pairs, "chars": chars, "sarvam_usd": round(sarvam, 2),
-            "llm_usd": round(llm, 2), "total_usd": round(sarvam + llm, 2)}
+    return {"books": len(books), "pairs": n_pairs, "chars": chars, "usd_per_pair": EST_LLM_USD_PER_PAIR,
+            "total_usd": round(n_pairs * EST_LLM_USD_PER_PAIR, 2)}
 
 
 def _pct(xs, q):
@@ -178,9 +176,6 @@ async def main(argv) -> int:
             except BudgetExceeded:
                 stop.set()
                 return engine.TranslationResult(lid, lang, "failed", ["budget"])
-            except SarvamQuotaError as e:
-                stop.set()
-                return engine.TranslationResult(lid, lang, "failed", [f"sarvam_quota: {e}"])
             except Exception as e:
                 return engine.TranslationResult(lid, lang, "failed", [f"error: {e}"])
             print(f"{lid} {lang}: {'skipped ' if r.skipped else ''}{r.status} ${r.cost_usd:.2f} {r.reasons[:3]}",

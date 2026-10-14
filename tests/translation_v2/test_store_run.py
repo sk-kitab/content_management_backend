@@ -7,7 +7,7 @@ from sqlalchemy import delete, select, text
 from source.database import SessionLocal
 from source.models import Summary, Translation, TranslationParagraph
 from source.services.translation_v2 import engine, store
-from tests.translation_v2.test_engine import make  # noqa: F401  (fixture)
+from tests.translation_v2.test_engine import make, translated_ids  # noqa: F401  (fixture)
 
 pytestmark = pytest.mark.asyncio
 
@@ -32,7 +32,7 @@ async def book(chapters):
 
 
 async def test_run_saves_version_paragraphs_and_summary_row(make, book):
-    deps, _ = make()
+    deps = make()
     r = await engine.run(SessionLocal, deps, book, "tamil")
     assert r.status == "ready" and r.version == 1 and not r.skipped
     async with SessionLocal() as s:
@@ -45,7 +45,7 @@ async def test_run_saves_version_paragraphs_and_summary_row(make, book):
 
 
 async def test_refresh_stale_and_partial_rerun(make, book):
-    deps, _ = make()
+    deps = make()
     await engine.run(SessionLocal, deps, book, "tamil")
     async with SessionLocal() as s:
         en = await store.load_english(s, book)
@@ -54,14 +54,14 @@ async def test_refresh_stale_and_partial_rerun(make, book):
         en.summary_chapters = ch
         await s.commit()
         assert await store.refresh_stale(s, book) == ["tamil"]
-    deps2, post2 = make()
+    deps2 = make()
     r = await engine.run(SessionLocal, deps2, book, "tamil")
-    assert r.version == 2 and post2.inputs("ta-IN") == ["Sleep is the only recovery tool."]
+    assert r.version == 2 and translated_ids(deps2) == [["c1.p1"]]
 
 
 async def test_failure_records_failed_row(make, book):
-    deps, _ = make()
-    deps.llm.responders["postedit"] = lambda p, s: (_ for _ in ()).throw(RuntimeError("boom"))
+    deps = make()
+    deps.llm.responders["translate"] = lambda p, s: (_ for _ in ()).throw(RuntimeError("boom"))
     r = await engine.run(SessionLocal, deps, book, "tamil")
     assert r.status == "failed" and "boom" in r.reasons[0]
     async with SessionLocal() as s:
@@ -70,7 +70,7 @@ async def test_failure_records_failed_row(make, book):
 
 
 async def test_save_version_is_atomic(make, book):
-    deps, _ = make()
+    deps = make()
     async with SessionLocal() as s:
         en = await store.load_english(s, book)
     out = engine.translate_book(deps, linear_id=book, title=en.title, author=en.author, chapters=en.summary_chapters,
@@ -90,7 +90,7 @@ async def test_run_refuses_to_overwrite_non_v2_summaries_row(make, book):
         s.add(Summary(linear_id=book, language="tamil", title="curated", author="x", status="draft",
                       final_summary="hand checked", summary_chapters={"0": {"title": "t", "content": "c"}}))
         await s.commit()
-    deps, _ = make()
+    deps = make()
     r = await engine.run(SessionLocal, deps, book, "tamil")
     assert r.status == "failed" and "refusing to overwrite" in r.reasons[0]
     async with SessionLocal() as s:

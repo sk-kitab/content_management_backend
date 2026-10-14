@@ -12,17 +12,15 @@ from dotenv import load_dotenv
 
 from source.services.translation.languages import get as get_spec
 from source.services.translation.llm import CLAUDE_JUDGE_MODEL, BudgetExceeded, CostMeter, LLM
-from source.services.translation_v2 import entities, glossary, mask, postedit, qa, refine, segment, store
+from source.services.translation_v2 import entities, glossary, qa, refine, segment, store, translate
 from source.services.translation_v2.config import (BACKEND, DRIFT_MIN, ENGINE_VERSION, ENTITY_DIR, GLOSSARY_DIR,
-                                                   SARVAM_CODES, WORK_DIR)
+                                                   WORK_DIR)
 from source.services.translation_v2.embed import GeminiEmbedder
-from source.services.translation_v2.sarvam import SarvamClient, SarvamQuotaError
 
 
 @dataclass
 class Deps:
     llm: Any
-    sarvam: Any
     embedder: Any
     meter: CostMeter
     glossary_dir: Path
@@ -97,7 +95,6 @@ class _Job:
     linear_id: str
     lang: str
     spec: Any
-    code: str                     # Sarvam language code
     prev: dict[str, dict]         # base version's paragraph rows by para_id
     paras: list                   # every segment, in book order
     trans: list                   # the translatable ones
@@ -116,7 +113,6 @@ class _Terms:
     renders: dict[str, str]
     gslice: dict[str, str]
     allowed: set[str]             # Latin words the renders legitimately contain
-    mask_texts: list[str]
     expected: dict[str, list[str]]  # para_id -> renders that must appear in its translation
 
 
@@ -132,13 +128,12 @@ def translate_book(deps: Deps, *, linear_id: str, title: str, author: str | None
                    prev: dict[str, dict] | None, cache: WorkCache, prev_scores: dict | None = None) -> BookOutput:
     job = _plan(deps, cache, linear_id, lang, chapters, prev or {})
     terms = _terms(job, title, author, prev_scores)
-    drafts = _sarvam_drafts(job, terms)
-    final, postedited, reasons = _postedit(job, terms, drafts)
+    final, drafts = _translate(job, terms)
     review = _review(job, terms, final)
     refined = _refine(job, terms, final, review)
     drift = _drift_by_para(job, review)
-    status, reasons, scores = _gate(job, terms, final, review, drift, refined, reasons)
-    rows = _paragraph_rows(job, drafts, postedited, final, review, drift, refined)
+    status, reasons, scores = _gate(job, terms, final, review, drift, refined)
+    rows = _paragraph_rows(job, drafts, final, review, drift, refined)
     rend = terms.renders
     return BookOutput(status, reasons, scores, rows, segment.assemble(job.paras, final, job.spec),
                       rend.get(title, title), rend.get(author, author) if author else None,
@@ -146,14 +141,14 @@ def translate_book(deps: Deps, *, linear_id: str, title: str, author: str | None
 
 
 def _plan(deps: Deps, cache: WorkCache, linear_id: str, lang: str, chapters, prev: dict[str, dict]) -> _Job:
-    spec, code = get_spec(lang), SARVAM_CODES[lang]
+    spec = get_spec(lang)
     paras = segment.segment(chapters)
     trans = [p for p in paras if p.translatable]
     work = [p for p in trans if prev.get(p.para_id, {}).get("source_hash") != p.source_hash]
     by_ch: dict[str, list] = {}
     for p in trans:
         by_ch.setdefault(p.chapter_key, []).append(p)
-    return _Job(deps, cache, linear_id, lang, spec, code, prev, paras, trans, work, {p.para_id for p in work},
+    return _Job(deps, cache, linear_id, lang, spec, prev, paras, trans, work, {p.para_id for p in work},
                 by_ch, {p.para_id: p for p in trans}, list(dict.fromkeys(p.chapter_key for p in work)))
 
 
@@ -171,51 +166,27 @@ def _terms(job: _Job, title: str, author: str | None, prev_scores: dict | None) 
             rend = {**rend, **prev_scores["renders"]}
         if isinstance(prev_scores.get("glossary_slice"), dict):
             gslice = {**gslice, **{k: v for k, v in prev_scores["glossary_slice"].items() if k in gslice}}
-    mask_texts = ents.mask_texts()
-    expected = {p.para_id: [rend[e] for e in mask.present(p.text, mask_texts) if e in rend] for p in job.trans}
-    return _Terms(rend, gslice, entities.latin_words(rend.values()), mask_texts, expected)
+    texts = ents.texts()
+    expected = {p.para_id: [rend[e] for e in entities.present(p.text, texts) if e in rend] for p in job.trans}
+    return _Terms(rend, gslice, entities.latin_words(rend.values()), expected)
 
 
-def _sarvam_drafts(job: _Job, terms: _Terms) -> dict[str, str]:
-    """Sarvam draft (masked), re-sending unmasked when a token is lost."""
-    masked = {p.para_id: mask.mask(p.text, terms.mask_texts) for p in job.work}
-    texts = [masked[p.para_id][0] for p in job.work]
-    outs = job.cache.get_or("sarvam", [job.lang, texts],
-                            lambda: job.deps.sarvam.translate(texts, job.code, tag=job.tag("sarvam")))
-    drafts: dict[str, str] = {}
-    lost_ps = []
-    for p, out in zip(job.work, outs):
-        text, lost = mask.restore(out, masked[p.para_id][1], terms.renders)
-        if lost:
-            lost_ps.append(p)
-        else:
-            drafts[p.para_id] = text
-    if lost_ps:
-        plain = [p.text for p in lost_ps]
-        outs2 = job.cache.get_or("sarvam_unmasked", [job.lang, plain],
-                                 lambda: job.deps.sarvam.translate(plain, job.code, tag=job.tag("sarvam")))
-        drafts.update({p.para_id: o for p, o in zip(lost_ps, outs2)})
-    return drafts
-
-
-def _postedit(job: _Job, terms: _Terms, drafts: dict[str, str]) -> tuple[dict[str, str], dict[str, str], list[str]]:
-    """Post-edit per touched chapter. Returns (final texts for every translatable paragraph, post-edits, reasons)."""
+def _translate(job: _Job, terms: _Terms) -> tuple[dict[str, str], dict[str, str]]:
+    """Gemini translation per touched chapter; unchanged paragraphs are carried and sent as context.
+    Returns (final texts for every translatable paragraph, this run's drafts)."""
     final = {p.para_id: job.prev[p.para_id]["final_text"] for p in job.trans if p.para_id not in job.work_ids}
-    postedited: dict[str, str] = {}
-    reasons: list[str] = []
+    drafts: dict[str, str] = {}
     for ck in job.touched:
         rows = [{"id": p.para_id, "english": p.text, "editable": p.para_id in job.work_ids,
-                 "draft": drafts[p.para_id] if p.para_id in job.work_ids else final[p.para_id]}
+                 "current": None if p.para_id in job.work_ids else final[p.para_id]}
                 for p in job.by_ch[ck]]
-        res = job.cache.get_or(f"postedit.{ck}", [job.lang, rows, terms.gslice, terms.renders],
-                               lambda: postedit.postedit_chapter(job.deps.llm, job.spec, rows, terms.gslice,
-                                                                 terms.renders, tag=job.tag("postedit", f"c{ck}")),
-                               keep=lambda v: not v["fallback"])
-        if res["fallback"]:
-            reasons.append(f"postedit_fallback:c{ck}")
-        postedited.update(res["paragraphs"])
-        final.update(res["paragraphs"])
-    return final, postedited, reasons
+        # translate_chapter raises on failure, so only successful results reach the cache
+        got = job.cache.get_or(f"translate.{ck}", [job.lang, rows, terms.gslice, terms.renders],
+                               lambda: translate.translate_chapter(job.deps.llm, job.spec, rows, terms.gslice,
+                                                                   terms.renders, tag=job.tag("translate", f"c{ck}")))
+        drafts.update(got)
+        final.update(got)
+    return final, drafts
 
 
 def _review(job: _Job, terms: _Terms, final: dict[str, str]) -> _Review:
@@ -233,10 +204,12 @@ def _review(job: _Job, terms: _Terms, final: dict[str, str]) -> _Review:
 
 
 def _drift(job: _Job, final: dict[str, str], name: str, pids: list[str]) -> dict[str, dict]:
+    """Drift of `pids`; a paragraph the back-translation missed is absent (unmeasured) and not cached."""
     return job.cache.get_or(name, [job.lang, {pid: final[pid] for pid in pids}],
-                            lambda: qa.drift(job.deps.sarvam, job.deps.embedder, job.lang,
+                            lambda: qa.drift(job.deps.llm, job.deps.embedder, job.lang,
                                              {pid: (job.src[pid].text, final[pid]) for pid in pids},
-                                             tag=job.tag("drift")))
+                                             tag=job.tag("backtranslate")),
+                            keep=lambda v: set(v) == set(pids))
 
 
 def _judge(job: _Job, final: dict[str, str], review: _Review, ck: str, ids: list[str], name: str) -> None:
@@ -277,6 +250,7 @@ def _refine(job: _Job, terms: _Terms, final: dict[str, str], review: _Review) ->
         final.update(fixed)
         refined |= set(fixed)
         for pid in fixed:
+            review.drift.pop(pid, None)       # the pre-refine measurement no longer describes the text
             review.fails[pid] = qa.para_failures(job.src[pid].text, final[pid], terms.expected[pid], terms.allowed)
         review.drift.update(_drift(job, final, f"drift.refine.{ck}", list(fixed)))
         _judge(job, final, review, ck, sorted(fixed), f"judge.refine.{ck}")
@@ -284,13 +258,19 @@ def _refine(job: _Job, terms: _Terms, final: dict[str, str], review: _Review) ->
 
 
 def _drift_by_para(job: _Job, review: _Review) -> dict[str, float | None]:
-    """This run's drift where measured, else the base version's."""
-    return {p.para_id: (review.drift[p.para_id]["drift"] if p.para_id in review.drift
-                        else job.prev.get(p.para_id, {}).get("drift")) for p in job.trans}
+    """This run's drift where measured; the base version's for unchanged paragraphs; else None (unmeasured)."""
+    return {p.para_id: _measured(job, review, p.para_id, "drift") for p in job.trans}
+
+
+def _measured(job: _Job, review: _Review, pid: str, field_name: str):
+    """A drift-step field ("drift" or "back_translation") for one paragraph, never from an older text."""
+    if pid in review.drift:
+        return review.drift[pid][field_name]
+    return None if pid in job.work_ids else job.prev.get(pid, {}).get(field_name)
 
 
 def _gate(job: _Job, terms: _Terms, final: dict[str, str], review: _Review, drift: dict[str, float | None],
-          refined: set[str], reasons: list[str]) -> tuple[str, list[str], dict]:
+          refined: set[str]) -> tuple[str, list[str], dict]:
     """Book-level QA and gate. Returns (status, reasons, scores)."""
     ids = [p.para_id for p in job.trans]
     final_text = "\n\n".join(final.get(pid, "") for pid in ids)
@@ -301,7 +281,7 @@ def _gate(job: _Job, terms: _Terms, final: dict[str, str], review: _Review, drif
     words = sum(len(p.text.split()) for p in job.trans)
     mqm, counts = qa.mqm_score(all_issues, words)
     para_reasons = [f"para:{pid}:{f}" for pid in sorted(review.fails) for f in review.fails[pid]]
-    status, reasons = qa.gate(job.lang, checks, gpct, mqm, counts, drift, review.unjudged, reasons + para_reasons)
+    status, reasons = qa.gate(job.lang, checks, gpct, mqm, counts, drift, review.unjudged, para_reasons)
     en_len = sum(len(p.text) for p in job.trans)
     scores = {"mqm": mqm, **counts, "glossary_pct": gpct,
               "drift_min": min((d for d in drift.values() if d is not None), default=None),
@@ -311,8 +291,8 @@ def _gate(job: _Job, terms: _Terms, final: dict[str, str], review: _Review, drif
     return status, reasons, scores
 
 
-def _paragraph_rows(job: _Job, drafts: dict[str, str], postedited: dict[str, str], final: dict[str, str],
-                    review: _Review, drift: dict[str, float | None], refined: set[str]) -> list[dict]:
+def _paragraph_rows(job: _Job, drafts: dict[str, str], final: dict[str, str], review: _Review,
+                    drift: dict[str, float | None], refined: set[str]) -> list[dict]:
     """One row per segment; unchanged paragraphs keep the base version's intermediate texts."""
     rows = []
     for p in job.paras:
@@ -321,11 +301,9 @@ def _paragraph_rows(job: _Job, drafts: dict[str, str], postedited: dict[str, str
         changed = pid in job.work_ids
         rows.append({
             "para_id": pid, "kind": p.kind, "source_hash": p.source_hash, "source_text": p.text,
-            "sarvam_text": drafts.get(pid) if changed else old.get("sarvam_text"),
-            "postedit_text": postedited.get(pid) if changed else old.get("postedit_text"),
+            "draft_text": drafts.get(pid) if changed else old.get("draft_text"),
             "final_text": final.get(pid, "") if p.translatable else "",
-            "back_translation": review.drift[pid]["back_translation"] if pid in review.drift
-            else old.get("back_translation"),
+            "back_translation": _measured(job, review, pid, "back_translation"),
             "drift": drift.get(pid),
             "issues": (review.issues.get(pid) if p.translatable else []),
             "refined": pid in refined if changed else bool(old.get("refined")),
@@ -345,15 +323,14 @@ class TranslationResult:
 
 
 def build_deps(max_usd: float = float("inf")) -> Deps:
-    load_dotenv(BACKEND / ".env")   # LLM/Sarvam read keys from os.environ
+    load_dotenv(BACKEND / ".env")   # LLM and the embedder read keys from os.environ
     if not os.getenv("ANTHROPIC_API_KEY"):
-        # spec: the judge must be a different model family from the Gemini post-editor; never fall back silently
+        # spec: the judge must be a different model family from the Gemini translator; never fall back silently
         raise RuntimeError("ANTHROPIC_API_KEY is not set: translation v2 requires the Claude judge "
                            f"({CLAUDE_JUDGE_MODEL}); refusing to fall back to a Gemini judge")
     meter = CostMeter(max_usd=max_usd)
-    return Deps(llm=LLM(meter, judge_model=CLAUDE_JUDGE_MODEL), sarvam=SarvamClient(meter),
-                embedder=GeminiEmbedder(), meter=meter, glossary_dir=GLOSSARY_DIR, entity_dir=ENTITY_DIR,
-                work_dir=WORK_DIR)
+    return Deps(llm=LLM(meter, judge_model=CLAUDE_JUDGE_MODEL), embedder=GeminiEmbedder(), meter=meter,
+                glossary_dir=GLOSSARY_DIR, entity_dir=ENTITY_DIR, work_dir=WORK_DIR)
 
 
 async def run(session_factory, deps: Deps, linear_id: str, lang: str, *, force: bool = False) -> TranslationResult:
@@ -380,9 +357,8 @@ async def run(session_factory, deps: Deps, linear_id: str, lang: str, *, force: 
         out = await asyncio.to_thread(translate_book, deps, linear_id=linear_id, title=en.title, author=en.author,
                                       chapters=en.summary_chapters, lang=lang, prev=prev, cache=cache,
                                       prev_scores=base.scores if base else None)
-    except (BudgetExceeded, SarvamQuotaError) as e:
-        await save_failed("budget" if isinstance(e, BudgetExceeded) else f"sarvam_quota: {e}",
-                          pair_cost(deps.meter, linear_id, lang) - before)
+    except BudgetExceeded:
+        await save_failed("budget", pair_cost(deps.meter, linear_id, lang) - before)
         raise
     except Exception as e:
         t = await save_failed(f"error: {e}", pair_cost(deps.meter, linear_id, lang) - before)

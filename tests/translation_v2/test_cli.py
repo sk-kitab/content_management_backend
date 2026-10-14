@@ -21,9 +21,9 @@ def test_parse_args_rejects_hindi():
 
 def test_estimate():
     e = cli.estimate([("A", 10_000), ("B", 30_000)], ["tamil", "odia"])
-    assert e["pairs"] == 4
-    assert e["sarvam_usd"] == round(40_000 * 2 * 2 * 1.1 / 10_000 * cli.SARVAM_USD_PER_10K_CHARS, 2)
-    assert e["llm_usd"] == round(4 * cli.EST_LLM_USD_PER_PAIR, 2)
+    assert e["pairs"] == 4 and e["chars"] == 80_000
+    assert e["total_usd"] == round(4 * cli.EST_LLM_USD_PER_PAIR, 2)
+    assert "sarvam_usd" not in e
 
 
 def test_summarize():
@@ -162,9 +162,8 @@ def test_main_exit_code_on_failed_results(monkeypatch, status, code):
 def test_estimate_pairs_cost_each_pair_once():
     books = [("A", 10_000), ("B", 30_000)]
     e = cli.estimate(books, ["tamil", "odia"], pairs=[("A", "tamil"), ("B", "tamil"), ("B", "odia")])
-    assert e["pairs"] == 3
-    assert e["sarvam_usd"] == round(70_000 * 2 * 1.1 / 10_000 * cli.SARVAM_USD_PER_10K_CHARS, 2)
-    assert e["llm_usd"] == round(3 * cli.EST_LLM_USD_PER_PAIR, 2)
+    assert e["pairs"] == 3 and e["chars"] == 70_000
+    assert e["total_usd"] == round(3 * cli.EST_LLM_USD_PER_PAIR, 2)
 
 
 def test_summarize_top_reasons_exclude_failed():

@@ -17,7 +17,7 @@ def test_extract_filters_and_caches(tmp_path):
     assert a.concepts == ["recovery", "overtraining"]
     b = entities.extract(llm, "B1", "Good to Go", "Christie Aschwanden", TEXT, tmp_path, tag="entities|B1|*")
     assert b == a and len(llm.calls) == 1
-    assert a.mask_texts()[-1] == "Good to Go"
+    assert a.texts()[-1] == "Good to Go"
 
 
 def test_renders_apply_rules_and_overrides(tmp_path):
@@ -112,3 +112,13 @@ def test_truncated_entity_cache_is_a_miss(tmp_path):
     llm = FakeLLM({"entities": lambda p, s: EXTRACT})
     a = entities.extract(llm, "B9", "Good to Go", "Christie Aschwanden", TEXT, tmp_path, tag="entities|B9|*")
     assert a.concepts == ["recovery", "overtraining"] and len(llm.calls) == 1
+
+
+def test_present():
+    assert entities.present("Drink Gatorade, skip Ice baths", ["Ice", "Gatorade", "Iceland"]) == ["Gatorade", "Ice"]
+
+
+def test_present_longest_match_and_word_bounds():
+    text = "NSF Certified for Sport, not NSF alone. Iceland is nice."
+    assert entities.present(text, ["NSF", "NSF Certified for Sport", "Ice"]) == ["NSF Certified for Sport", "NSF"]
+    assert entities.present("plain", []) == []

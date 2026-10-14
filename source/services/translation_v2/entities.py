@@ -31,7 +31,8 @@ class BookEntities:
     entities: list[dict]
     concepts: list[str]
 
-    def mask_texts(self) -> list[str]:
+    def texts(self) -> list[str]:
+        """Every English text whose rendering must appear in a translation (entities and the title)."""
         return [e["text"] for e in self.entities] + ([self.title] if self.title else [])
 
 
@@ -135,3 +136,19 @@ def renders(llm, ents: BookEntities, spec: LanguageSpec, g: Glossary, cache_dir:
 
 def latin_words(values) -> set[str]:
     return {w.lower() for v in values for w in LATIN.findall(v)}
+
+
+def _pattern(texts: list[str]) -> re.Pattern | None:
+    ents = sorted({e for e in texts if e and e.strip()}, key=len, reverse=True)
+    if not ents:
+        return None
+    return re.compile(r"(?<!\w)(" + "|".join(map(re.escape, ents)) + r")(?!\w)")
+
+
+def present(text: str, texts: list[str]) -> list[str]:
+    """The entity texts that occur in `text` as whole words, longest first (a longer match hides its parts)."""
+    pat = _pattern(texts)
+    if pat is None:
+        return []
+    found = {m.group(1) for m in pat.finditer(text)}
+    return sorted(found, key=lambda e: (-len(e), e))

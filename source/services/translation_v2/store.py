@@ -10,7 +10,7 @@ from source.services.translation_v2.config import ENGINE_VERSION
 
 DONE = ("ready", "needs_review")          # a usable translation
 SUCCESS = DONE + ("stale",)
-PARA_FIELDS = ("para_id", "kind", "source_hash", "source_text", "sarvam_text", "postedit_text", "final_text",
+PARA_FIELDS = ("para_id", "kind", "source_hash", "source_text", "draft_text", "final_text",
                "back_translation", "drift", "issues", "refined")
 
 

@@ -162,8 +162,7 @@ class TranslationParagraph(Base):
     kind: Mapped[str] = mapped_column(Text, nullable=False)
     source_hash: Mapped[str] = mapped_column(Text, nullable=False)
     source_text: Mapped[str] = mapped_column(Text, nullable=False)
-    sarvam_text: Mapped[str | None] = mapped_column(Text)
-    postedit_text: Mapped[str | None] = mapped_column(Text)
+    draft_text: Mapped[str | None] = mapped_column(Text)   # Gemini translation before refine
     final_text: Mapped[str] = mapped_column(Text, nullable=False)
     back_translation: Mapped[str | None] = mapped_column(Text)
     drift: Mapped[float | None] = mapped_column(Float)
