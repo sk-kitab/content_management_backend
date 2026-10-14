@@ -1,8 +1,8 @@
 # backend/routers/translations.py — translation v2: trigger jobs and read results
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from source.database import SessionLocal, get_session
@@ -13,14 +13,16 @@ from source.services.translation_v2.config import CMS_JOB_MAX_USD, DEFAULT_LANGU
 
 router = APIRouter(prefix="/api/translations", tags=["translations"])
 
+IN_FLIGHT_TTL = timedelta(hours=2)  # older pending/running rows are treated as stuck
+
 
 async def _run_translate_job(job_id: int, linear_id: str, lang: str, force: bool) -> None:
-    async with SessionLocal() as s:
-        await s.execute(update(PipelineJob).where(PipelineJob.id == job_id)
-                        .values(status="running", started_at=datetime.now(timezone.utc)))
-        await s.commit()
     status, error = "done", None
     try:
+        async with SessionLocal() as s:
+            await s.execute(update(PipelineJob).where(PipelineJob.id == job_id)
+                            .values(status="running", started_at=datetime.now(timezone.utc)))
+            await s.commit()
         r = await engine.run(SessionLocal, engine.build_deps(CMS_JOB_MAX_USD), linear_id, lang, force=force)
         if r.status == "failed":
             status, error = "failed", "; ".join(r.reasons)
@@ -42,7 +44,8 @@ async def _in_flight(s: AsyncSession, linear_id: str) -> set[str]:
     """Languages with a translate job already pending or running for this book."""
     rows = await s.execute(select(PipelineJob.language).where(
         PipelineJob.linear_id == linear_id, PipelineJob.job_type == "translate",
-        PipelineJob.status.in_(("pending", "running"))))
+        PipelineJob.status.in_(("pending", "running")),
+        PipelineJob.created_at > datetime.now(timezone.utc) - IN_FLIGHT_TTL))
     return set(rows.scalars())
 
 
@@ -51,6 +54,8 @@ async def translate(linear_id: str, body: TranslateRequest, background_tasks: Ba
                     session: AsyncSession = Depends(get_session)):
     if await store.load_english(session, linear_id) is None:
         raise HTTPException(404, f"English summary {linear_id} not found")
+    # serialize check+insert per book; the commit below releases the lock
+    await session.execute(text("select pg_advisory_xact_lock(hashtext(:k))"), {"k": f"translate:{linear_id}"})
     requested = list(dict.fromkeys(body.languages or DEFAULT_LANGUAGES))
     busy = await _in_flight(session, linear_id)
     skipped = [lang for lang in requested if lang in busy]

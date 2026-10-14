@@ -1,13 +1,27 @@
 from types import SimpleNamespace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
+from sqlalchemy import delete
 from httpx import ASGITransport, AsyncClient
 
 from backend.main import app
+from source.database import SessionLocal
+from source.models import PipelineJob
 from source.routers import translations
 
 pytestmark = pytest.mark.asyncio
+
+
+TEST_IDS = ("TEST-TV2-ROUTER", "TEST-TV2-INFLIGHT")
+
+
+@pytest.fixture(autouse=True)
+async def _cleanup_jobs():
+    yield
+    async with SessionLocal() as s:
+        await s.execute(delete(PipelineJob).where(PipelineJob.linear_id.in_(TEST_IDS)))
+        await s.commit()
 
 
 @pytest.fixture
@@ -94,3 +108,15 @@ async def test_trigger_all_in_flight_409(fake_store, monkeypatch):
         r = await c.post("/api/translations/TEST-TV2-ROUTER/translate", json={"languages": ["tamil"]})
     assert r.status_code == 409 and "tamil" in r.json()["detail"]
     assert fake_store == []
+
+
+async def test_in_flight_ignores_stale_rows():
+    now = datetime.now(timezone.utc)
+    async with SessionLocal() as s:
+        s.add(PipelineJob(linear_id="TEST-TV2-INFLIGHT", language="tamil", job_type="translate",
+                          status="pending", created_at=now))
+        s.add(PipelineJob(linear_id="TEST-TV2-INFLIGHT", language="odia", job_type="translate",
+                          status="pending", created_at=now - timedelta(hours=3)))
+        await s.commit()
+    async with SessionLocal() as s:
+        assert await translations._in_flight(s, "TEST-TV2-INFLIGHT") == {"tamil"}
