@@ -1,0 +1,213 @@
+"""Translation v2 engine. translate_book is the sync core (all API work, no DB); run() wraps it with Neon I/O."""
+import hashlib
+import json
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from source.services.translation.languages import get as get_spec
+from source.services.translation.llm import CostMeter
+from source.services.translation_v2 import entities, glossary, mask, postedit, qa, refine, segment
+from source.services.translation_v2.config import DRIFT_MIN, ENGINE_VERSION, SARVAM_CODES
+
+
+@dataclass
+class Deps:
+    llm: Any
+    sarvam: Any
+    embedder: Any
+    meter: CostMeter
+    glossary_dir: Path
+    entity_dir: Path
+    work_dir: Path
+
+
+@dataclass
+class BookOutput:
+    status: str
+    reasons: list[str]
+    scores: dict
+    paragraphs: list[dict]
+    summary_chapters: dict
+    title: str
+    author: str | None
+    source_hash: str
+
+
+class WorkCache:
+    """Per (book, language) step results on disk, keyed by ENGINE_VERSION + inputs, so a crash resumes."""
+
+    def __init__(self, root: Path | None):
+        self.root = Path(root) if root else None
+
+    def get_or(self, name: str, key_parts, fn: Callable[[], Any]) -> Any:
+        if self.root is None:
+            return fn()
+        key = hashlib.sha256(json.dumps([ENGINE_VERSION, key_parts], ensure_ascii=False, sort_keys=True)
+                             .encode()).hexdigest()
+        path = self.root / f"{name}.json"
+        if path.exists():
+            d = json.loads(path.read_text(encoding="utf-8"))
+            if d.get("key") == key:
+                return d["value"]
+        value = fn()
+        self.root.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"key": key, "value": value}, ensure_ascii=False), encoding="utf-8")
+        return value
+
+    def clear(self) -> None:
+        if self.root and self.root.exists():
+            shutil.rmtree(self.root)
+
+
+def pair_cost(meter: CostMeter, linear_id: str, lang: str) -> float:
+    with meter._lock:
+        return sum(row["usd"] for tag, row in meter.by_tag.items() if tag.split("|")[1:3] == [linear_id, lang])
+
+
+def _problems(fails: list[str], issues: list[dict], d: float | None) -> list[str]:
+    out = list(fails)
+    out += [f"{i['severity']} {i['category']}: \"{i['quote']}\" -> {i['fix']}"
+            for i in issues if i["severity"] in ("major", "critical")]
+    if d is not None and d < DRIFT_MIN:
+        out.append(f"meaning drift (back-translation similarity {d:.2f}); re-check the meaning against the English")
+    return out
+
+
+def translate_book(deps: Deps, *, linear_id: str, title: str, author: str | None, chapters, lang: str,
+                   prev: dict[str, dict] | None, cache: WorkCache) -> BookOutput:
+    spec = get_spec(lang)
+    code = SARVAM_CODES[lang]
+    t = lambda step, extra=None: f"{step}|{linear_id}|{lang}" + (f"|{extra}" if extra else "")  # noqa: E731
+    prev = prev or {}
+
+    paras = segment.segment(chapters)
+    trans = [p for p in paras if p.translatable]
+    work = [p for p in trans if prev.get(p.para_id, {}).get("source_hash") != p.source_hash]
+    work_ids = {p.para_id for p in work}
+    english_text = "\n\n".join(p.text for p in trans)
+
+    # Entities, glossary, renders
+    ents = entities.extract(deps.llm, linear_id, title, author, english_text, deps.entity_dir,
+                            tag=f"entities|{linear_id}|*")
+    g = glossary.ensure(deps.llm, spec, ents.concepts, deps.glossary_dir, tag=t("glossary"))
+    rend = entities.renders(deps.llm, ents, spec, g, deps.entity_dir, linear_id, tag=t("renders"))
+    allowed = entities.latin_words(rend.values())
+    gslice = glossary.slice_for(g, english_text)
+    mask_texts = ents.mask_texts()
+
+    # Sarvam draft (masked), re-sending unmasked when a token is lost
+    masked = {p.para_id: mask.mask(p.text, mask_texts) for p in work}
+    outs = cache.get_or("sarvam", [lang, [masked[p.para_id][0] for p in work]],
+                        lambda: deps.sarvam.translate([masked[p.para_id][0] for p in work], code, tag=t("sarvam")))
+    drafts: dict[str, str] = {}
+    lost_ps = []
+    for p, out in zip(work, outs):
+        text, lost = mask.restore(out, masked[p.para_id][1], rend)
+        if lost:
+            lost_ps.append(p)
+        else:
+            drafts[p.para_id] = text
+    if lost_ps:
+        outs2 = cache.get_or("sarvam_unmasked", [lang, [p.text for p in lost_ps]],
+                             lambda: deps.sarvam.translate([p.text for p in lost_ps], code, tag=t("sarvam")))
+        drafts.update({p.para_id: o for p, o in zip(lost_ps, outs2)})
+
+    # Post-edit per touched chapter
+    final = {p.para_id: prev[p.para_id]["final_text"] for p in trans if p.para_id not in work_ids}
+    postedited: dict[str, str] = {}
+    reasons: list[str] = []
+    touched = list(dict.fromkeys(p.chapter_key for p in work))
+    by_ch = {ck: [p for p in trans if p.chapter_key == ck] for ck in touched}
+    for ck in touched:
+        rows = [{"id": p.para_id, "english": p.text, "editable": p.para_id in work_ids,
+                 "draft": drafts[p.para_id] if p.para_id in work_ids else final[p.para_id]} for p in by_ch[ck]]
+        res = cache.get_or(f"postedit.{ck}", [lang, rows, gslice, rend],
+                           lambda: postedit.postedit_chapter(deps.llm, spec, rows, gslice, rend, tag=t("postedit", f"c{ck}")))
+        if res["fallback"]:
+            reasons.append(f"postedit_fallback:c{ck}")
+        postedited.update(res["paragraphs"])
+        final.update(res["paragraphs"])
+
+    # QA on the working set
+    expected = {p.para_id: [rend[e] for e in mask.present(p.text, mask_texts) if e in rend] for p in trans}
+    src = {p.para_id: p for p in trans}
+    fails = {pid: qa.para_failures(src[pid].text, final[pid], expected[pid], allowed) for pid in work_ids}
+    dr = cache.get_or("drift", [lang, {pid: final[pid] for pid in sorted(work_ids)}],
+                      lambda: qa.drift(deps.sarvam, deps.embedder, lang,
+                                       {pid: (src[pid].text, final[pid]) for pid in sorted(work_ids)}, tag=t("drift")))
+    issues = {pid: prev[pid].get("issues") or [] for pid in final if pid not in work_ids}
+    unjudged: list[str] = []
+
+    def judge(ck: str, ids: list[str], name: str):
+        rows = [{"id": p.para_id, "english": p.text, "translation": final[p.para_id]} for p in by_ch[ck]]
+        got = cache.get_or(name, [lang, rows, ids],
+                           lambda: qa.judge_chapter(deps.llm, spec, rows, ids, tag=t("judge", f"c{ck}")))
+        if got is None:
+            unjudged.append(f"c{ck}")
+            return
+        for pid in ids:
+            issues[pid] = [i for i in got if i["para_id"] == pid]
+
+    for ck in touched:
+        judge(ck, [p.para_id for p in by_ch[ck]], f"judge.{ck}")
+
+    # One refine round
+    refined: set[str] = set()
+    for ck in touched:
+        rows = []
+        for p in by_ch[ck]:
+            if p.para_id not in work_ids:
+                continue
+            probs = _problems(fails[p.para_id], issues.get(p.para_id, []), dr.get(p.para_id, {}).get("drift"))
+            if probs:
+                rows.append({"id": p.para_id, "english": p.text, "current": final[p.para_id], "problems": probs})
+        if not rows:
+            continue
+        fixed = cache.get_or(f"refine.{ck}", [lang, rows],
+                             lambda: refine.refine_chapter(deps.llm, spec, rows, gslice, rend, tag=t("refine", f"c{ck}")))
+        if not fixed:
+            continue
+        final.update(fixed)
+        refined |= set(fixed)
+        for pid in fixed:
+            fails[pid] = qa.para_failures(src[pid].text, final[pid], expected[pid], allowed)
+        dr.update(cache.get_or(f"drift.refine.{ck}", [lang, fixed],
+                               lambda: qa.drift(deps.sarvam, deps.embedder, lang,
+                                                {pid: (src[pid].text, final[pid]) for pid in fixed}, tag=t("drift"))))
+        judge(ck, sorted(fixed), f"judge.refine.{ck}")
+
+    # Book-level QA and gate
+    ids = [p.para_id for p in trans]
+    final_text = "\n\n".join(final.get(pid, "") for pid in ids)
+    checks = qa.book_checks(final_text, spec, allowed, ids, [pid for pid in ids if final.get(pid, "").strip()])
+    gpct = qa.glossary_adherence([(src[pid].text, final.get(pid, "")) for pid in ids], gslice)
+    all_issues = [i for pid in ids for i in issues.get(pid, [])]
+    words = sum(len(p.text.split()) for p in trans)
+    mqm, counts = qa.mqm_score(all_issues, words)
+    drift_all = {pid: (dr[pid]["drift"] if pid in dr else prev.get(pid, {}).get("drift")) for pid in ids}
+    para_reasons = [f"para:{pid}:{f}" for pid in sorted(fails) for f in fails[pid]]
+    status, reasons = qa.gate(lang, checks, gpct, mqm, counts, drift_all, unjudged, reasons + para_reasons)
+
+    rows_out = []
+    for p in paras:
+        pid = p.para_id
+        old = prev.get(pid, {})
+        changed = pid in work_ids
+        rows_out.append({
+            "para_id": pid, "kind": p.kind, "source_hash": p.source_hash, "source_text": p.text,
+            "sarvam_text": drafts.get(pid) if changed else old.get("sarvam_text"),
+            "postedit_text": postedited.get(pid) if changed else old.get("postedit_text"),
+            "final_text": final.get(pid, "") if p.translatable else "",
+            "back_translation": dr[pid]["back_translation"] if pid in dr else old.get("back_translation"),
+            "drift": drift_all.get(pid), "issues": issues.get(pid, []) if p.translatable else [],
+            "refined": pid in refined if changed else bool(old.get("refined")),
+        })
+    en_len = sum(len(p.text) for p in trans)
+    scores = {"mqm": mqm, **counts, "glossary_pct": gpct,
+              "drift_min": min((d for d in drift_all.values() if d is not None), default=None),
+              "length_ratio": round(sum(len(final.get(pid, "")) for pid in ids) / max(en_len, 1), 3),
+              "checks": qa.v1.to_json(checks), "unjudged": unjudged, "refined": sorted(refined)}
+    return BookOutput(status, reasons, scores, rows_out, segment.assemble(paras, final, spec),
+                      rend.get(title, title), rend.get(author, author) if author else None, segment.book_hash(paras))
