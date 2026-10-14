@@ -1,4 +1,5 @@
 """QA for translation v2: deterministic checks, back-translation drift, Opus MQM judge, status gate."""
+import json
 import re
 import unicodedata
 from collections import Counter
@@ -6,6 +7,9 @@ from collections import Counter
 from source.services.translation import checks as v1
 from source.services.translation.checks import CheckResult
 from source.services.translation.languages import LanguageSpec
+from source.services.translation.llm import LLMError
+from source.services.translation_v2.config import DRIFT_MIN, GLOSSARY_MIN, SARVAM_CODES, mqm_min
+from source.services.translation_v2.embed import cosine
 
 DIGITS = re.compile(r"\d+")
 
@@ -52,3 +56,78 @@ def glossary_adherence(pairs: list[tuple[str, str]], gslice: dict[str, str]) -> 
                 total += 1
                 hits += target in final
     return 100.0 if total == 0 else round(hits * 100 / total, 2)
+
+
+# ── Drift ────────────────────────────────────────────────────────────────────
+
+def drift(sarvam, embedder, lang: str, pairs: dict[str, tuple[str, str]], *, tag: str) -> dict[str, dict]:
+    if not pairs:
+        return {}
+    ids = list(pairs)
+    backs = sarvam.translate([pairs[i][1] for i in ids], "en-IN", SARVAM_CODES[lang], tag=tag)
+    vecs = embedder.embed([pairs[i][0] for i in ids] + backs)
+    n = len(ids)
+    return {pid: {"back_translation": backs[k], "drift": round(cosine(vecs[k], vecs[n + k]), 4)}
+            for k, pid in enumerate(ids)}
+
+
+# ── MQM judge ────────────────────────────────────────────────────────────────
+
+CATEGORIES = ("accuracy", "omission", "addition", "terminology", "fluency", "register")
+SEVERITIES = ("minor", "major", "critical")
+WEIGHTS = {"minor": 1, "major": 5, "critical": 25}
+
+JUDGE_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["issues"],
+    "properties": {"issues": {"type": "array", "items": {
+        "type": "object", "additionalProperties": False,
+        "required": ["para_id", "category", "severity", "quote", "fix"],
+        "properties": {"para_id": {"type": "string"},
+                       "category": {"type": "string", "enum": list(CATEGORIES)},
+                       "severity": {"type": "string", "enum": list(SEVERITIES)},
+                       "quote": {"type": "string"}, "fix": {"type": "string"}}}}},
+}
+
+JUDGE_SYSTEM = """You are a strict professional {name} translation reviewer using MQM.
+Compare each translation with its English source. Report only real errors, each with the exact quote from the
+translation and a corrected {name} fix. Categories: accuracy (meaning changed), omission, addition, terminology
+(names/terms inconsistent or wrong), fluency (grammar, unnatural phrasing), register (should be simple, warm,
+spoken {name} — not textbook). Severity: minor (reader barely notices), major (meaning or naturalness clearly hurt),
+critical (wrong or misleading meaning). Only report issues for paragraph ids listed in judge_ids. If a paragraph has no
+errors, report nothing for it."""
+
+
+def judge_chapter(llm, spec: LanguageSpec, rows: list[dict], judge_ids: list[str], *, tag: str) -> list[dict] | None:
+    prompt = "INPUT:\n" + json.dumps({"judge_ids": judge_ids, "paragraphs": rows}, ensure_ascii=False)
+    allowed = set(judge_ids)
+    for _ in range(2):
+        try:
+            resp = llm.judge_json(prompt, JUDGE_SYSTEM.format(name=spec.name), JUDGE_SCHEMA, tag=tag)
+        except LLMError:
+            continue
+        return [i for i in resp.get("issues") or []
+                if i.get("para_id") in allowed and i.get("category") in CATEGORIES and i.get("severity") in SEVERITIES]
+    return None
+
+
+def mqm_score(issues: list[dict], english_words: int) -> tuple[float, dict]:
+    counts = {s: sum(1 for i in issues if i.get("severity") == s) for s in SEVERITIES}
+    penalty = sum(WEIGHTS[s] * n for s, n in counts.items()) * 1000 / max(english_words, 1)
+    return round(max(0.0, 100 - penalty), 2), counts
+
+
+# ── Gate ─────────────────────────────────────────────────────────────────────
+
+def gate(lang: str, checks: list[CheckResult], glossary_pct: float, mqm: float, counts: dict,
+         drift: dict[str, float | None], unjudged: list[str], extra_reasons: list[str]) -> tuple[str, list[str]]:
+    reasons = [f"check:{c.name}" for c in checks if c.hard and not c.passed]
+    if glossary_pct < GLOSSARY_MIN:
+        reasons.append(f"glossary<{GLOSSARY_MIN:g}:{glossary_pct:g}")
+    if counts.get("critical", 0):
+        reasons.append(f"critical:{counts['critical']}")
+    if mqm < mqm_min(lang):
+        reasons.append(f"mqm<{mqm_min(lang):g}:{mqm:g}")
+    reasons += [f"drift<{DRIFT_MIN:g}:{pid}" for pid, d in drift.items() if d is not None and d < DRIFT_MIN]
+    reasons += [f"unjudged:{ck}" for ck in unjudged]
+    reasons += extra_reasons
+    return ("ready" if not reasons else "needs_review"), reasons
