@@ -361,13 +361,18 @@ async def run(session_factory, deps: Deps, linear_id: str, lang: str, *, force: 
         en = await store.load_english(s, linear_id)
         if en is None or not en.summary_chapters:
             raise ValueError(f"No English summary_chapters for {linear_id}")
-        h = segment.book_hash(segment.segment(en.summary_chapters))
+        h = segment.english_hash(en.summary_chapters)
         last = await store.latest(s, linear_id, lang)
-        if last and not force and last.status in ("ready", "needs_review") and last.source_hash == h:
+        if not force and store.is_current(last, h):
             return TranslationResult(linear_id, lang, last.status, last.reasons or [], last.version,
                                      float(last.cost_usd or 0), skipped=True)
         base = None if force else await store.latest(s, linear_id, lang, statuses=store.SUCCESS)
         prev = await store.paragraph_dicts(s, base.id) if base else None
+
+    async def save_failed(reason: str, cost: float):
+        async with session_factory() as s:
+            return await store.save_failed(s, linear_id=linear_id, lang=lang, source_hash=h, reason=reason,
+                                           cost_usd=cost)
 
     cache = WorkCache(deps.work_dir / linear_id / lang)
     before = pair_cost(deps.meter, linear_id, lang)
@@ -376,15 +381,11 @@ async def run(session_factory, deps: Deps, linear_id: str, lang: str, *, force: 
                                       chapters=en.summary_chapters, lang=lang, prev=prev, cache=cache,
                                       prev_scores=base.scores if base else None)
     except (BudgetExceeded, SarvamQuotaError) as e:
-        async with session_factory() as s:
-            await store.save_failed(s, linear_id=linear_id, lang=lang, source_hash=h,
-                                    reason="budget" if isinstance(e, BudgetExceeded) else f"sarvam_quota: {e}",
-                                    cost_usd=pair_cost(deps.meter, linear_id, lang) - before)
+        await save_failed("budget" if isinstance(e, BudgetExceeded) else f"sarvam_quota: {e}",
+                          pair_cost(deps.meter, linear_id, lang) - before)
         raise
     except Exception as e:
-        async with session_factory() as s:
-            t = await store.save_failed(s, linear_id=linear_id, lang=lang, source_hash=h, reason=f"error: {e}",
-                                        cost_usd=pair_cost(deps.meter, linear_id, lang) - before)
+        t = await save_failed(f"error: {e}", pair_cost(deps.meter, linear_id, lang) - before)
         return TranslationResult(linear_id, lang, "failed", [f"error: {e}"], t.version)
 
     cost = pair_cost(deps.meter, linear_id, lang) - before
@@ -393,9 +394,7 @@ async def run(session_factory, deps: Deps, linear_id: str, lang: str, *, force: 
             en = await store.load_english(s, linear_id)
             t = await store.save_version(s, english=en, lang=lang, out=out, cost_usd=cost)
     except Exception as e:   # e.g. refusing to overwrite a curated summaries row; nothing was written
-        async with session_factory() as s:
-            t = await store.save_failed(s, linear_id=linear_id, lang=lang, source_hash=h,
-                                        reason=f"error: {e}", cost_usd=cost)
+        t = await save_failed(f"error: {e}", cost)
         return TranslationResult(linear_id, lang, "failed", [f"error: {e}"], t.version, cost)
     cache.clear()
     return TranslationResult(linear_id, lang, out.status, out.reasons, t.version, cost)
