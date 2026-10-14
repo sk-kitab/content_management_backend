@@ -121,3 +121,90 @@ def test_pair_cost_sums_only_that_pair():
     m.add("sarvam|B1|odia", "gemini-2.5-pro", 1000, 0, 0)
     m.add("entities|B1|*", "gemini-2.5-pro", 1000, 0, 0)
     assert engine.pair_cost(m, "B1", "tamil") == pytest.approx(1000 * 1.25 / 1e6)
+
+
+def test_unchanged_paragraph_failure_still_gates_partial_rerun(make, chapters):
+    import re
+    deps, _ = make()
+    base = deps.llm.responders["postedit"]
+
+    def bad(p, s):
+        out = base(p, s)
+        if "c0.p1" in out["paragraphs"]:
+            out["paragraphs"]["c0.p1"] = re.sub(r"\d", "", out["paragraphs"]["c0.p1"])
+        return out
+
+    deps.llm.responders["postedit"] = bad
+    first = run(deps, chapters)
+    by = {r["para_id"]: r for r in first.paragraphs}
+    assert any(r.startswith("para:c0.p1:numbers") for r in first.reasons), first.reasons
+    chapters["1"]["content"] = "Sleep is the only recovery tool.\n\n---"
+    deps2, _ = make()
+    second = run(deps2, chapters, prev=by)
+    assert second.status == "needs_review"
+    assert any(r.startswith("para:c0.p1:numbers") for r in second.reasons), second.reasons
+
+
+def test_failed_judge_not_cached(make, chapters, tmp_path):
+    from source.services.translation.llm import LLMError
+
+    def boom(p, s):
+        raise LLMError("x")
+
+    deps, _ = make(judge=boom)
+    cache = engine.WorkCache(tmp_path / "wc")
+    out = run(deps, chapters, cache=cache)
+    assert any(r.startswith("unjudged:") for r in out.reasons) or out.scores["unjudged"]
+    deps2, _ = make()
+    out2 = run(deps2, chapters, cache=cache)
+    assert [c for c in deps2.llm.calls if c[1].startswith("judge")]
+    assert out2.scores["unjudged"] == [] and not any(r.startswith("unjudged:") for r in out2.reasons)
+
+
+def test_corrupt_cache_file_is_a_miss(make, chapters, tmp_path):
+    (tmp_path / "wc").mkdir()
+    (tmp_path / "wc" / "sarvam.json").write_text("{trunc", encoding="utf-8")
+    deps, post = make()
+    out = run(deps, chapters, cache=engine.WorkCache(tmp_path / "wc"))
+    assert out.paragraphs and post.inputs("ta-IN")
+    assert not list((tmp_path / "wc").glob("*.tmp"))
+
+
+def test_partial_rerun_judges_only_working_ids(make, chapters):
+    deps, _ = make()
+    first = run(deps, chapters)
+    prev = {r["para_id"]: r for r in first.paragraphs}
+    chapters["1"]["content"] = "Sleep is the only recovery tool.\n\n---"
+    seen = []
+
+    def judge(p, s):
+        seen.append(payload(p)["judge_ids"])
+        return {"issues": []}
+
+    deps2, _ = make(judge=judge)
+    run(deps2, chapters, prev=prev)
+    assert seen[0] == ["c1.p1"]
+
+
+def test_unjudged_carries_forward_and_is_rejudged(make, chapters):
+    from source.services.translation.llm import LLMError
+
+    def boom(p, s):
+        raise LLMError("x")
+
+    deps, _ = make(judge=boom)
+    first = run(deps, chapters)
+    assert first.scores["unjudged"] == sorted(set(first.scores["unjudged"]))
+    by = {r["para_id"]: r for r in first.paragraphs}
+    assert by["c0.p1"]["issues"] is None
+    prev = {k: dict(v, issues=([] if k != "c0.p1" else None)) for k, v in by.items()}
+    seen = []
+
+    def judge(p, s):
+        seen.append(payload(p)["judge_ids"])
+        return {"issues": []}
+
+    deps2, post2 = make(judge=judge)
+    out = run(deps2, chapters, prev=prev)
+    assert post2.inputs("ta-IN") == [] and seen == [["c0.p1"]]
+    assert out.scores["unjudged"] == []

@@ -1,8 +1,9 @@
 """Translation v2 engine. translate_book is the sync core (all API work, no DB); run() wraps it with Neon I/O."""
 import hashlib
 import json
+import os
 import shutil
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field  # noqa: F401  (field is used by Task 10)
 from pathlib import Path
 from typing import Any, Callable
 
@@ -41,19 +42,26 @@ class WorkCache:
     def __init__(self, root: Path | None):
         self.root = Path(root) if root else None
 
-    def get_or(self, name: str, key_parts, fn: Callable[[], Any]) -> Any:
+    def get_or(self, name: str, key_parts, fn: Callable[[], Any], keep: Callable[[Any], bool] = lambda v: True) -> Any:
         if self.root is None:
             return fn()
         key = hashlib.sha256(json.dumps([ENGINE_VERSION, key_parts], ensure_ascii=False, sort_keys=True)
                              .encode()).hexdigest()
         path = self.root / f"{name}.json"
         if path.exists():
-            d = json.loads(path.read_text(encoding="utf-8"))
-            if d.get("key") == key:
-                return d["value"]
+            try:
+                d = json.loads(path.read_text(encoding="utf-8"))
+                if d.get("key") == key:
+                    return d["value"]
+            except (json.JSONDecodeError, AttributeError, KeyError):
+                pass    # truncated or foreign file: treat as a miss
         value = fn()
+        if not keep(value):
+            return value
         self.root.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"key": key, "value": value}, ensure_ascii=False), encoding="utf-8")
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"key": key, "value": value}, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
         return value
 
     def clear(self) -> None:
@@ -119,12 +127,15 @@ def translate_book(deps: Deps, *, linear_id: str, title: str, author: str | None
     postedited: dict[str, str] = {}
     reasons: list[str] = []
     touched = list(dict.fromkeys(p.chapter_key for p in work))
-    by_ch = {ck: [p for p in trans if p.chapter_key == ck] for ck in touched}
+    by_ch: dict[str, list] = {}
+    for p in trans:
+        by_ch.setdefault(p.chapter_key, []).append(p)
     for ck in touched:
         rows = [{"id": p.para_id, "english": p.text, "editable": p.para_id in work_ids,
                  "draft": drafts[p.para_id] if p.para_id in work_ids else final[p.para_id]} for p in by_ch[ck]]
         res = cache.get_or(f"postedit.{ck}", [lang, rows, gslice, rend],
-                           lambda: postedit.postedit_chapter(deps.llm, spec, rows, gslice, rend, tag=t("postedit", f"c{ck}")))
+                           lambda: postedit.postedit_chapter(deps.llm, spec, rows, gslice, rend, tag=t("postedit", f"c{ck}")),
+                           keep=lambda v: not v["fallback"])
         if res["fallback"]:
             reasons.append(f"postedit_fallback:c{ck}")
         postedited.update(res["paragraphs"])
@@ -133,25 +144,32 @@ def translate_book(deps: Deps, *, linear_id: str, title: str, author: str | None
     # QA on the working set
     expected = {p.para_id: [rend[e] for e in mask.present(p.text, mask_texts) if e in rend] for p in trans}
     src = {p.para_id: p for p in trans}
-    fails = {pid: qa.para_failures(src[pid].text, final[pid], expected[pid], allowed) for pid in work_ids}
+    fails = {p.para_id: qa.para_failures(p.text, final[p.para_id], expected[p.para_id], allowed) for p in trans}
     dr = cache.get_or("drift", [lang, {pid: final[pid] for pid in sorted(work_ids)}],
                       lambda: qa.drift(deps.sarvam, deps.embedder, lang,
                                        {pid: (src[pid].text, final[pid]) for pid in sorted(work_ids)}, tag=t("drift")))
-    issues = {pid: prev[pid].get("issues") or [] for pid in final if pid not in work_ids}
+    issues: dict[str, list | None] = {pid: prev[pid].get("issues") for pid in final if pid not in work_ids}
     unjudged: list[str] = []
+    carry = {p.para_id for p in trans if p.para_id not in work_ids and issues[p.para_id] is None}
 
     def judge(ck: str, ids: list[str], name: str):
         rows = [{"id": p.para_id, "english": p.text, "translation": final[p.para_id]} for p in by_ch[ck]]
         got = cache.get_or(name, [lang, rows, ids],
-                           lambda: qa.judge_chapter(deps.llm, spec, rows, ids, tag=t("judge", f"c{ck}")))
+                           lambda: qa.judge_chapter(deps.llm, spec, rows, ids, tag=t("judge", f"c{ck}")),
+                           keep=lambda v: v is not None)
         if got is None:
-            unjudged.append(f"c{ck}")
+            if f"c{ck}" not in unjudged:
+                unjudged.append(f"c{ck}")
+            for pid in ids:
+                issues[pid] = None
             return
         for pid in ids:
             issues[pid] = [i for i in got if i["para_id"] == pid]
 
-    for ck in touched:
-        judge(ck, [p.para_id for p in by_ch[ck]], f"judge.{ck}")
+    judge_cks = list(dict.fromkeys(touched + [p.chapter_key for p in trans if p.para_id in carry]))
+    for ck in judge_cks:
+        jids = [p.para_id for p in by_ch[ck] if p.para_id in work_ids or p.para_id in carry]
+        judge(ck, jids, f"judge.{ck}")
 
     # One refine round
     refined: set[str] = set()
@@ -160,7 +178,7 @@ def translate_book(deps: Deps, *, linear_id: str, title: str, author: str | None
         for p in by_ch[ck]:
             if p.para_id not in work_ids:
                 continue
-            probs = _problems(fails[p.para_id], issues.get(p.para_id, []), dr.get(p.para_id, {}).get("drift"))
+            probs = _problems(fails[p.para_id], issues.get(p.para_id) or [], dr.get(p.para_id, {}).get("drift"))
             if probs:
                 rows.append({"id": p.para_id, "english": p.text, "current": final[p.para_id], "problems": probs})
         if not rows:
@@ -183,7 +201,7 @@ def translate_book(deps: Deps, *, linear_id: str, title: str, author: str | None
     final_text = "\n\n".join(final.get(pid, "") for pid in ids)
     checks = qa.book_checks(final_text, spec, allowed, ids, [pid for pid in ids if final.get(pid, "").strip()])
     gpct = qa.glossary_adherence([(src[pid].text, final.get(pid, "")) for pid in ids], gslice)
-    all_issues = [i for pid in ids for i in issues.get(pid, [])]
+    all_issues = [i for pid in ids for i in (issues.get(pid) or [])]
     words = sum(len(p.text.split()) for p in trans)
     mqm, counts = qa.mqm_score(all_issues, words)
     drift_all = {pid: (dr[pid]["drift"] if pid in dr else prev.get(pid, {}).get("drift")) for pid in ids}
@@ -201,7 +219,8 @@ def translate_book(deps: Deps, *, linear_id: str, title: str, author: str | None
             "postedit_text": postedited.get(pid) if changed else old.get("postedit_text"),
             "final_text": final.get(pid, "") if p.translatable else "",
             "back_translation": dr[pid]["back_translation"] if pid in dr else old.get("back_translation"),
-            "drift": drift_all.get(pid), "issues": issues.get(pid, []) if p.translatable else [],
+            "drift": drift_all.get(pid),
+            "issues": (issues.get(pid) if p.translatable else []),
             "refined": pid in refined if changed else bool(old.get("refined")),
         })
     en_len = sum(len(p.text) for p in trans)
