@@ -1,0 +1,28 @@
+{
+  "lang": "tamil",
+  "version": "0.1-draft",
+  "status": "draft",
+  "signed_off_by": null,
+  "rules": [
+    "Address: நீங்கள் throughout; no switch to நாம்/நமது unless the English does.",
+    "Pick one imperative form (-ுங்கள்) and keep it.",
+    "Spoken Tamil (koduntamil) vs written Tamil: lead to decide the target — rule must be explicit.",
+    "Hard check: every word must be pure Tamil script (plus allowed numerals)."
+  ],
+  "observed_problems": [
+    "Wrong-script letters inside Tamil words (Bengali সত্তை in உள்ள সত্তை; look-alike glyph slips). Opus scored these 2.",
+    "Spoken/written mix: stiff passives (ஊக்கப்படுத்தப்படுகின்றன, ஆதரிக்கப்படுகிறது) and calques (\"பற்றியது அல்ல, மாறாக ... பற்றியது\").",
+    "Register wobble: நீங்கள் then நமது; அவர் then அவர்கள் for one person.",
+    "Imperative inconsistency: -ுங்கள் then அனுமதிக்கவும்.",
+    "Meaning drift: ஆலோசனை (advice) for 'suggestion'; தனிமை (loneliness) for 'separation'; வெறித்தனமாக too strong for 'frantically'."
+  ],
+  "extra_avoid_pairs": [],
+  "ban_words": [],
+  "approved_terms": {},
+  "examples": [],
+  "open_questions": [
+    "Target: written-formal Tamil, or lightly spoken? This is the single biggest decision.",
+    "Allowed English loanwords in Tamil script?",
+    "Which passive forms are fine?"
+  ]
+}

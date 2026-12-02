@@ -43,6 +43,7 @@ def cost_usd(model: str, input_tokens: int, output_tokens: int) -> float:
 @dataclass
 class CostMeter:
     max_usd: float = float("inf")
+    discount: float = 1.0      # 0.5 for Gemini batch API calls
     by_tag: dict = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -61,7 +62,7 @@ class CostMeter:
                 tag, {"input_tokens": 0, "output_tokens": 0, "usd": 0.0, "seconds": 0.0, "calls": 0})
             row["input_tokens"] += input_tokens
             row["output_tokens"] += output_tokens
-            row["usd"] += cost_usd(model, input_tokens, output_tokens)
+            row["usd"] += cost_usd(model, input_tokens, output_tokens) * self.discount
             row["seconds"] += seconds
             row["calls"] += 1
 
